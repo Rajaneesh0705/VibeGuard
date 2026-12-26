@@ -34,24 +34,32 @@ def http_request(
     *,
     headers: dict[str, str] | None = None,
     body: Any = None,
+    raw_body: str | None = None,
+    timeout: float = 5.0,
 ) -> dict[str, Any]:
     """Send an HTTP request and return masked request metadata plus response details."""
     req_headers = dict(headers or {})
     data: bytes | None = None
-    if body is not None:
+    logged_body: Any = body
+    if raw_body is not None:
+        req_headers.setdefault("Content-Type", "application/json")
+        data = raw_body.encode("utf-8")
+        logged_body = raw_body if len(raw_body) <= 500 else f"{raw_body[:200]}... ({len(raw_body)} bytes)"
+    elif body is not None:
         req_headers.setdefault("Content-Type", "application/json")
         data = json.dumps(body).encode("utf-8")
+        logged_body = _truncate_obj(body)
 
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
             return {
                 "request": {
                     "method": method,
                     "url": url,
                     "headers": mask_headers(req_headers),
-                    "body": body,
+                    "body": logged_body,
                 },
                 "status": int(resp.status),
                 "content_type": resp.headers.get("Content-Type", ""),
@@ -65,7 +73,7 @@ def http_request(
                 "method": method,
                 "url": url,
                 "headers": mask_headers(req_headers),
-                "body": body,
+                "body": logged_body,
             },
             "status": int(err.code),
             "content_type": err.headers.get("Content-Type", "") if err.headers else "",
@@ -78,13 +86,23 @@ def http_request(
                 "method": method,
                 "url": url,
                 "headers": mask_headers(req_headers),
-                "body": body,
+                "body": logged_body,
             },
             "status": 0,
             "content_type": "",
             "body_text": str(err),
             "body_json": None,
         }
+
+
+def _truncate_obj(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return obj if len(obj) <= 300 else f"{obj[:120]}... ({len(obj)} chars)"
+    if isinstance(obj, dict):
+        return {k: _truncate_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_truncate_obj(v) for v in obj[:10]]
+    return obj
 
 
 def extract_record_id(body_json: Any, param_name: str = "id") -> str | None:
