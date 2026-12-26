@@ -1,0 +1,2 @@
+semgrep>=1.90.0
+bandit>=1.7.9
