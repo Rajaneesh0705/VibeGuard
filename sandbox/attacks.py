@@ -107,6 +107,325 @@ def _evaluate_injection(
     return None, ""
 
 
+def run_attacks_on_handoff(handoff: dict[str, Any], repo_path_str: str = "") -> dict[str, Any]:
+    """Run unauthenticated access and injection tests against an already-running app."""
+    app_url: str = handoff["app_url"]
+    routes: list[dict[str, Any]] = handoff["routes"]
+    user_a = handoff["users"][0]
+    user_b = handoff["users"][1]
+
+    findings: list[dict[str, Any]] = []
+    could_not_test: list[dict[str, Any]] = []
+    passed_count = 0
+    total_checks = 0
+
+    signup_route, login_route, identity_field, password_field = detect_auth_endpoints(routes)
+    resources = group_id_resources(routes)
+    create_by_base = {r["base_path"]: r["create"] for r in resources if r["create"]}
+
+    seeded_ids: dict[str, str] = {}
+    other_user_markers: list[str] = []
+    for res in resources:
+        if res["create"] is not None:
+            rec_id, marker, _resp = create_marker_record(app_url, res["create"], res["param_name"], user_a)
+            if rec_id:
+                seeded_ids[res["base_path"]] = rec_id
+                other_user_markers.append(marker)
+
+    auth_variants = [
+        ("no token", {}),
+        ("malformed token", {"Authorization": "Bearer not.a.valid.jwt"}),
+        ("forged token", {"Authorization": f"Bearer {_forged_jwt()}"}),
+    ]
+
+    for route in routes:
+        if not _is_sensitive_unauth_candidate(route, signup_route, login_route):
+            continue
+
+        total_checks += 1
+        method = route["method"]
+        path = route["path"]
+        path_params = route.get("path_params", [])
+
+        target_url = f"{app_url}{path}"
+        if path_params:
+            base_path = re.sub(r"/:[A-Za-z_][\w]*$", "", path) or "/"
+            rec_id = None if method in ("PUT", "PATCH", "DELETE") else seeded_ids.get(base_path)
+            if not rec_id and base_path in create_by_base:
+                rec_id, _m, _r = create_marker_record(
+                    app_url, create_by_base[base_path], path_params[0], user_a
+                )
+            if not rec_id:
+                rec_id = "1"
+            target_url = resolve_item_url(app_url, path, path_params[0], rec_id)
+
+        ctrl_body = build_payload(route.get("body_fields", []), "vg_unauth_ctrl") if method in ("POST", "PUT", "PATCH") else None
+        control_resp = http_request(method, target_url, headers=user_a["auth_headers"], body=ctrl_body)
+
+        bypassed_variant: tuple[str, dict[str, Any]] | None = None
+        suspected_variant: tuple[str, dict[str, Any]] | None = None
+        route_error = False
+
+        for variant_name, variant_headers in auth_variants:
+            atk_body = build_payload(route.get("body_fields", []), f"vg_unauth_{variant_name.replace(' ', '_')}") if method in ("POST", "PUT", "PATCH") else None
+            atk_resp = http_request(method, target_url, headers=variant_headers, body=atk_body)
+            if 200 <= atk_resp["status"] < 300:
+                bypassed_variant = (variant_name, atk_resp)
+                break
+            if atk_resp["status"] >= 500:
+                suspected_variant = (variant_name, atk_resp)
+            elif atk_resp["status"] not in (401, 403):
+                route_error = True
+
+        if bypassed_variant is not None:
+            vname, vresp = bypassed_variant
+            findings.append(
+                make_finding(
+                    finding_id=f"AUTH-{len(findings) + 1:03d}",
+                    category="Broken Authentication / Unauthenticated Access",
+                    severity="high",
+                    status="confirmed",
+                    title=f"Unauthenticated access ({vname}) allowed on {method} {path}",
+                    description=(
+                        f"Endpoint {method} {path} accepted an unauthenticated request ({vname}) "
+                        f"and returned HTTP {vresp['status']} instead of 401/403."
+                    ),
+                    location=f"{method} {path}",
+                    control_resp=control_resp,
+                    attack_resp=vresp,
+                    verify_resp=None,
+                    steps=[
+                        f"Control check: authenticated request to {method} {path} returned HTTP {control_resp['status']}.",
+                        f"Send {method} {path} with {vname}.",
+                        f"Server returned HTTP {vresp['status']} instead of rejecting with 401 or 403.",
+                    ],
+                )
+            )
+        elif suspected_variant is not None:
+            vname, vresp = suspected_variant
+            findings.append(
+                make_finding(
+                    finding_id=f"AUTH-{len(findings) + 1:03d}",
+                    category="Broken Authentication / Unauthenticated Access",
+                    severity="medium",
+                    status="suspected",
+                    title=f"Unexpected HTTP {vresp['status']} on unauthenticated {method} {path} ({vname})",
+                    description=(
+                        f"Endpoint {method} {path} returned HTTP {vresp['status']} when called with {vname}."
+                    ),
+                    location=f"{method} {path}",
+                    control_resp=control_resp,
+                    attack_resp=vresp,
+                    verify_resp=None,
+                    steps=[
+                        f"Send {method} {path} with {vname}.",
+                        f"Server returned HTTP {vresp['status']}.",
+                    ],
+                )
+            )
+        elif route_error:
+            could_not_test.append(
+                {
+                    "location": f"{method} {path}",
+                    "check": "unauthenticated_access",
+                    "status": "could not test",
+                    "reason": "Endpoint returned non-2xx and non-401/403 status",
+                }
+            )
+        else:
+            passed_count += 1
+
+    for route in routes:
+        method = route["method"]
+        path = route["path"]
+        body_fields = route.get("body_fields", [])
+        path_params = route.get("path_params", [])
+        query_params = route.get("query_params", [])
+
+        if not (body_fields or path_params or query_params):
+            continue
+
+        is_login = bool(login_route and method == login_route["method"] and path == login_route["path"])
+        is_signup = bool(signup_route and method == signup_route["method"] and path == signup_route["path"])
+        headers = {} if (is_login or is_signup or not route.get("auth_required")) else user_b["auth_headers"]
+
+        base_url = f"{app_url}{path}"
+        if path_params:
+            base_path = re.sub(r"/:[A-Za-z_][\w]*$", "", path) or "/"
+            rec_id = seeded_ids.get(base_path, "1")
+            resolved_url = resolve_item_url(app_url, path, path_params[0], rec_id)
+        else:
+            resolved_url = base_url
+
+        if body_fields and method in ("POST", "PUT", "PATCH"):
+            total_checks += 1
+            if is_login:
+                ctrl_payload = {identity_field: user_b["username"], password_field: "wrong_control_password"}
+            else:
+                ctrl_payload = build_payload(body_fields, "vg_ctrl_benign")
+            control_resp = http_request(method, resolved_url, headers=headers, body=ctrl_payload)
+
+            found_body_issue = False
+            for field in body_fields:
+                if found_body_issue:
+                    break
+                candidates: list[tuple[str, Any, bool]] = [
+                    ("SQL injection", p, False) for p in SQLI_PAYLOADS
+                ] + [
+                    ("NoSQL injection", NOSQL_BODY_PAYLOAD, False),
+                    ("Script injection", SCRIPT_PROBE, True),
+                ]
+                for attack_type, payload_val, is_script in candidates:
+                    atk_payload = dict(ctrl_payload)
+                    atk_payload[field] = payload_val
+                    atk_resp = http_request(method, resolved_url, headers=headers, body=atk_payload)
+                    verdict, reason = _evaluate_injection(
+                        attack_resp=atk_resp,
+                        control_resp=control_resp,
+                        is_login_route=is_login,
+                        other_user_markers=other_user_markers,
+                        is_script_probe=is_script,
+                    )
+                    if verdict is not None:
+                        findings.append(
+                            make_finding(
+                                finding_id=f"INJ-{len(findings) + 1:03d}",
+                                category=attack_type,
+                                severity="high" if verdict == "confirmed" else "medium",
+                                status=verdict,
+                                title=f"{attack_type} in body field '{field}' on {method} {path}",
+                                description=f"{reason} when sending {attack_type} payload in body field '{field}'.",
+                                location=f"{method} {path} (body.{field})",
+                                control_resp=control_resp,
+                                attack_resp=atk_resp,
+                                verify_resp=None,
+                                steps=[
+                                    f"Control check: send benign payload to {method} {path} (HTTP {control_resp['status']}).",
+                                    f"Send {attack_type} payload in body field '{field}'.",
+                                    reason,
+                                ],
+                            )
+                        )
+                        found_body_issue = True
+                        break
+
+            if not found_body_issue:
+                passed_count += 1
+
+        if path_params:
+            total_checks += 1
+            param = path_params[0]
+            ctrl_url = resolve_item_url(app_url, path, param, "999999")
+            control_resp = http_request(method, ctrl_url, headers=headers)
+
+            found_path_issue = False
+            for attack_type, raw_val, is_script in (
+                [("SQL injection", p, False) for p in ("1' OR '1'='1", "1 OR 1=1")]
+                + [("Script injection", SCRIPT_PROBE, True)]
+            ):
+                encoded = urllib.parse.quote(raw_val, safe="")
+                atk_url = resolve_item_url(app_url, path, param, encoded)
+                atk_resp = http_request(method, atk_url, headers=headers)
+                verdict, reason = _evaluate_injection(
+                    attack_resp=atk_resp,
+                    control_resp=control_resp,
+                    is_login_route=False,
+                    other_user_markers=other_user_markers,
+                    is_script_probe=is_script,
+                )
+                if verdict is not None:
+                    findings.append(
+                        make_finding(
+                            finding_id=f"INJ-{len(findings) + 1:03d}",
+                            category=attack_type,
+                            severity="high" if verdict == "confirmed" else "medium",
+                            status=verdict,
+                            title=f"{attack_type} in path param ':{param}' on {method} {path}",
+                            description=f"{reason} when sending {attack_type} payload in ':{param}'.",
+                            location=f"{method} {path} (:{param})",
+                            control_resp=control_resp,
+                            attack_resp=atk_resp,
+                            verify_resp=None,
+                            steps=[
+                                f"Control check: send benign ID 999999 to {method} {path} (HTTP {control_resp['status']}).",
+                                f"Send {attack_type} payload in path param ':{param}'.",
+                                reason,
+                            ],
+                        )
+                    )
+                    found_path_issue = True
+                    break
+
+            if not found_path_issue:
+                passed_count += 1
+
+        for qparam in query_params:
+            total_checks += 1
+            ctrl_url = f"{resolved_url}?{urllib.parse.urlencode({qparam: 'vg_ctrl_nonexistent_xyz'})}"
+            control_resp = http_request(method, ctrl_url, headers=headers)
+
+            found_query_issue = False
+            query_candidates: list[tuple[str, str, bool]] = (
+                [("SQL injection", f"{qparam}={urllib.parse.quote(p, safe='')}", False) for p in SQLI_PAYLOADS]
+                + [
+                    ("NoSQL injection", f"{urllib.parse.quote(f'{qparam}[$ne]', safe='')}=", False),
+                    ("Script injection", f"{qparam}={urllib.parse.quote(SCRIPT_PROBE, safe='')}", True),
+                ]
+            )
+            for attack_type, qs, is_script in query_candidates:
+                atk_url = f"{resolved_url}?{qs}"
+                atk_resp = http_request(method, atk_url, headers=headers)
+                verdict, reason = _evaluate_injection(
+                    attack_resp=atk_resp,
+                    control_resp=control_resp,
+                    is_login_route=False,
+                    other_user_markers=other_user_markers,
+                    is_script_probe=is_script,
+                )
+                if verdict is not None:
+                    findings.append(
+                        make_finding(
+                            finding_id=f"INJ-{len(findings) + 1:03d}",
+                            category=attack_type,
+                            severity="high" if verdict == "confirmed" else "medium",
+                            status=verdict,
+                            title=f"{attack_type} in query param '{qparam}' on {method} {path}",
+                            description=f"{reason} when sending {attack_type} payload in query param '{qparam}'.",
+                            location=f"{method} {path} (?{qparam})",
+                            control_resp=control_resp,
+                            attack_resp=atk_resp,
+                            verify_resp=None,
+                            steps=[
+                                f"Control check: send benign query ?{qparam}=vg_ctrl_nonexistent_xyz (HTTP {control_resp['status']}).",
+                                f"Send {attack_type} payload in query param '{qparam}'.",
+                                reason,
+                            ],
+                        )
+                    )
+                    found_query_issue = True
+                    break
+
+            if not found_query_issue:
+                passed_count += 1
+
+    confirmed_count = sum(1 for f in findings if f["status"] == "confirmed")
+    suspected_count = sum(1 for f in findings if f["status"] == "suspected")
+
+    return {
+        "repo_path": str(Path(repo_path_str).resolve()) if repo_path_str else "",
+        "app_url": app_url,
+        "summary": {
+            "total_checks": total_checks,
+            "passed": passed_count,
+            "confirmed": confirmed_count,
+            "suspected": suspected_count,
+            "could_not_test": len(could_not_test),
+        },
+        "findings": findings,
+        "could_not_test": could_not_test,
+    }
+
+
 def run_attack_tests(
     repo_path_str: str,
     *,
@@ -124,332 +443,11 @@ def run_attack_tests(
         }
 
     handoff = json.loads(Path(session_res["handoff_path"]).read_text(encoding="utf-8"))
-    app_url: str = handoff["app_url"]
     container_id: str = handoff["container_id"]
-    routes: list[dict[str, Any]] = handoff["routes"]
-    user_a = handoff["users"][0]
-    user_b = handoff["users"][1]
-
-    findings: list[dict[str, Any]] = []
-    could_not_test: list[dict[str, Any]] = []
-    passed_count = 0
-    total_checks = 0
-
     try:
-        signup_route, login_route, identity_field, password_field = detect_auth_endpoints(routes)
-        resources = group_id_resources(routes)
-        create_by_base = {r["base_path"]: r["create"] for r in resources if r["create"]}
-
-        # Seed one record per resource as userA so we can detect cross-user leaks via injection
-        # and have valid IDs for control/unauth checks.
-        seeded_ids: dict[str, str] = {}
-        other_user_markers: list[str] = []
-        for res in resources:
-            if res["create"] is not None:
-                rec_id, marker, _resp = create_marker_record(app_url, res["create"], res["param_name"], user_a)
-                if rec_id:
-                    seeded_ids[res["base_path"]] = rec_id
-                    other_user_markers.append(marker)
-
-        # 1. Unauthenticated access tests
-        auth_variants = [
-            ("no token", {}),
-            ("malformed token", {"Authorization": "Bearer not.a.valid.jwt"}),
-            ("forged token", {"Authorization": f"Bearer {_forged_jwt()}"}),
-        ]
-
-        for route in routes:
-            if not _is_sensitive_unauth_candidate(route, signup_route, login_route):
-                continue
-
-            total_checks += 1
-            method = route["method"]
-            path = route["path"]
-            path_params = route.get("path_params", [])
-
-            target_url = f"{app_url}{path}"
-            if path_params:
-                base_path = re.sub(r"/:[A-Za-z_][\w]*$", "", path) or "/"
-                rec_id = None if method in ("PUT", "PATCH", "DELETE") else seeded_ids.get(base_path)
-                if not rec_id and base_path in create_by_base:
-                    rec_id, _m, _r = create_marker_record(
-                        app_url, create_by_base[base_path], path_params[0], user_a
-                    )
-                if not rec_id:
-                    rec_id = "1"
-                target_url = resolve_item_url(app_url, path, path_params[0], rec_id)
-
-            ctrl_body = build_payload(route.get("body_fields", []), "vg_unauth_ctrl") if method in ("POST", "PUT", "PATCH") else None
-            control_resp = http_request(method, target_url, headers=user_a["auth_headers"], body=ctrl_body)
-
-            bypassed_variant: tuple[str, dict[str, Any]] | None = None
-            suspected_variant: tuple[str, dict[str, Any]] | None = None
-            route_error = False
-
-            for variant_name, variant_headers in auth_variants:
-                atk_body = build_payload(route.get("body_fields", []), f"vg_unauth_{variant_name.replace(' ', '_')}") if method in ("POST", "PUT", "PATCH") else None
-                atk_resp = http_request(method, target_url, headers=variant_headers, body=atk_body)
-                if 200 <= atk_resp["status"] < 300:
-                    bypassed_variant = (variant_name, atk_resp)
-                    break
-                if atk_resp["status"] >= 500:
-                    suspected_variant = (variant_name, atk_resp)
-                elif atk_resp["status"] not in (401, 403):
-                    route_error = True
-
-            if bypassed_variant is not None:
-                vname, vresp = bypassed_variant
-                findings.append(
-                    make_finding(
-                        finding_id=f"AUTH-{len(findings) + 1:03d}",
-                        category="Broken Authentication / Unauthenticated Access",
-                        severity="high",
-                        status="confirmed",
-                        title=f"Unauthenticated access ({vname}) allowed on {method} {path}",
-                        description=(
-                            f"Endpoint {method} {path} accepted an unauthenticated request ({vname}) "
-                            f"and returned HTTP {vresp['status']} instead of 401/403."
-                        ),
-                        location=f"{method} {path}",
-                        control_resp=control_resp,
-                        attack_resp=vresp,
-                        verify_resp=None,
-                        steps=[
-                            f"Control check: authenticated request to {method} {path} returned HTTP {control_resp['status']}.",
-                            f"Send {method} {path} with {vname}.",
-                            f"Server returned HTTP {vresp['status']} instead of rejecting with 401 or 403.",
-                        ],
-                    )
-                )
-            elif suspected_variant is not None:
-                vname, vresp = suspected_variant
-                findings.append(
-                    make_finding(
-                        finding_id=f"AUTH-{len(findings) + 1:03d}",
-                        category="Broken Authentication / Unauthenticated Access",
-                        severity="medium",
-                        status="suspected",
-                        title=f"Unexpected HTTP {vresp['status']} on unauthenticated {method} {path} ({vname})",
-                        description=(
-                            f"Endpoint {method} {path} returned HTTP {vresp['status']} when called with {vname}."
-                        ),
-                        location=f"{method} {path}",
-                        control_resp=control_resp,
-                        attack_resp=vresp,
-                        verify_resp=None,
-                        steps=[
-                            f"Send {method} {path} with {vname}.",
-                            f"Server returned HTTP {vresp['status']}.",
-                        ],
-                    )
-                )
-            elif route_error:
-                could_not_test.append(
-                    {
-                        "location": f"{method} {path}",
-                        "check": "unauthenticated_access",
-                        "status": "could not test",
-                        "reason": "Endpoint returned non-2xx and non-401/403 status",
-                    }
-                )
-            else:
-                passed_count += 1
-
-        # 2. Injection tests (SQLi, NoSQLi, Script) on body fields, path params, and query params
-        for route in routes:
-            method = route["method"]
-            path = route["path"]
-            body_fields = route.get("body_fields", [])
-            path_params = route.get("path_params", [])
-            query_params = route.get("query_params", [])
-
-            if not (body_fields or path_params or query_params):
-                continue
-
-            is_login = bool(login_route and method == login_route["method"] and path == login_route["path"])
-            is_signup = bool(signup_route and method == signup_route["method"] and path == signup_route["path"])
-            headers = {} if (is_login or is_signup or not route.get("auth_required")) else user_b["auth_headers"]
-
-            base_url = f"{app_url}{path}"
-            if path_params:
-                base_path = re.sub(r"/:[A-Za-z_][\w]*$", "", path) or "/"
-                rec_id = seeded_ids.get(base_path, "1")
-                resolved_url = resolve_item_url(app_url, path, path_params[0], rec_id)
-            else:
-                resolved_url = base_url
-
-            # 2a. Body field injections
-            if body_fields and method in ("POST", "PUT", "PATCH"):
-                total_checks += 1
-                if is_login:
-                    ctrl_payload = {identity_field: user_b["username"], password_field: "wrong_control_password"}
-                else:
-                    ctrl_payload = build_payload(body_fields, "vg_ctrl_benign")
-                control_resp = http_request(method, resolved_url, headers=headers, body=ctrl_payload)
-
-                found_body_issue = False
-                for field in body_fields:
-                    if found_body_issue:
-                        break
-                    candidates: list[tuple[str, Any, bool]] = [
-                        ("SQL injection", p, False) for p in SQLI_PAYLOADS
-                    ] + [
-                        ("NoSQL injection", NOSQL_BODY_PAYLOAD, False),
-                        ("Script injection", SCRIPT_PROBE, True),
-                    ]
-                    for attack_type, payload_val, is_script in candidates:
-                        atk_payload = dict(ctrl_payload)
-                        atk_payload[field] = payload_val
-                        atk_resp = http_request(method, resolved_url, headers=headers, body=atk_payload)
-                        verdict, reason = _evaluate_injection(
-                            attack_resp=atk_resp,
-                            control_resp=control_resp,
-                            is_login_route=is_login,
-                            other_user_markers=other_user_markers,
-                            is_script_probe=is_script,
-                        )
-                        if verdict is not None:
-                            findings.append(
-                                make_finding(
-                                    finding_id=f"INJ-{len(findings) + 1:03d}",
-                                    category=attack_type,
-                                    severity="high" if verdict == "confirmed" else "medium",
-                                    status=verdict,
-                                    title=f"{attack_type} in body field '{field}' on {method} {path}",
-                                    description=f"{reason} when sending {attack_type} payload in body field '{field}'.",
-                                    location=f"{method} {path} (body.{field})",
-                                    control_resp=control_resp,
-                                    attack_resp=atk_resp,
-                                    verify_resp=None,
-                                    steps=[
-                                        f"Control check: send benign payload to {method} {path} (HTTP {control_resp['status']}).",
-                                        f"Send {attack_type} payload in body field '{field}'.",
-                                        reason,
-                                    ],
-                                )
-                            )
-                            found_body_issue = True
-                            break
-
-                if not found_body_issue:
-                    passed_count += 1
-
-            # 2b. Path parameter injections
-            if path_params:
-                total_checks += 1
-                param = path_params[0]
-                ctrl_url = resolve_item_url(app_url, path, param, "999999")
-                control_resp = http_request(method, ctrl_url, headers=headers)
-
-                found_path_issue = False
-                for attack_type, raw_val, is_script in (
-                    [("SQL injection", p, False) for p in ("1' OR '1'='1", "1 OR 1=1")]
-                    + [("Script injection", SCRIPT_PROBE, True)]
-                ):
-                    encoded = urllib.parse.quote(raw_val, safe="")
-                    atk_url = resolve_item_url(app_url, path, param, encoded)
-                    atk_resp = http_request(method, atk_url, headers=headers)
-                    verdict, reason = _evaluate_injection(
-                        attack_resp=atk_resp,
-                        control_resp=control_resp,
-                        is_login_route=False,
-                        other_user_markers=other_user_markers,
-                        is_script_probe=is_script,
-                    )
-                    if verdict is not None:
-                        findings.append(
-                            make_finding(
-                                finding_id=f"INJ-{len(findings) + 1:03d}",
-                                category=attack_type,
-                                severity="high" if verdict == "confirmed" else "medium",
-                                status=verdict,
-                                title=f"{attack_type} in path param ':{param}' on {method} {path}",
-                                description=f"{reason} when sending {attack_type} payload in ':{param}'.",
-                                location=f"{method} {path} (:{param})",
-                                control_resp=control_resp,
-                                attack_resp=atk_resp,
-                                verify_resp=None,
-                                steps=[
-                                    f"Control check: send benign ID 999999 to {method} {path} (HTTP {control_resp['status']}).",
-                                    f"Send {attack_type} payload in path param ':{param}'.",
-                                    reason,
-                                ],
-                            )
-                        )
-                        found_path_issue = True
-                        break
-
-                if not found_path_issue:
-                    passed_count += 1
-
-            # 2c. Query parameter injections
-            for qparam in query_params:
-                total_checks += 1
-                ctrl_url = f"{resolved_url}?{urllib.parse.urlencode({qparam: 'vg_ctrl_nonexistent_xyz'})}"
-                control_resp = http_request(method, ctrl_url, headers=headers)
-
-                found_query_issue = False
-                query_candidates: list[tuple[str, str, bool]] = (
-                    [("SQL injection", f"{qparam}={urllib.parse.quote(p, safe='')}", False) for p in SQLI_PAYLOADS]
-                    + [
-                        ("NoSQL injection", f"{urllib.parse.quote(f'{qparam}[$ne]', safe='')}=", False),
-                        ("Script injection", f"{qparam}={urllib.parse.quote(SCRIPT_PROBE, safe='')}", True),
-                    ]
-                )
-                for attack_type, qs, is_script in query_candidates:
-                    atk_url = f"{resolved_url}?{qs}"
-                    atk_resp = http_request(method, atk_url, headers=headers)
-                    verdict, reason = _evaluate_injection(
-                        attack_resp=atk_resp,
-                        control_resp=control_resp,
-                        is_login_route=False,
-                        other_user_markers=other_user_markers,
-                        is_script_probe=is_script,
-                    )
-                    if verdict is not None:
-                        findings.append(
-                            make_finding(
-                                finding_id=f"INJ-{len(findings) + 1:03d}",
-                                category=attack_type,
-                                severity="high" if verdict == "confirmed" else "medium",
-                                status=verdict,
-                                title=f"{attack_type} in query param '{qparam}' on {method} {path}",
-                                description=f"{reason} when sending {attack_type} payload in query param '{qparam}'.",
-                                location=f"{method} {path} (?{qparam})",
-                                control_resp=control_resp,
-                                attack_resp=atk_resp,
-                                verify_resp=None,
-                                steps=[
-                                    f"Control check: send benign query ?{qparam}=vg_ctrl_nonexistent_xyz (HTTP {control_resp['status']}).",
-                                    f"Send {attack_type} payload in query param '{qparam}'.",
-                                    reason,
-                                ],
-                            )
-                        )
-                        found_query_issue = True
-                        break
-
-                if not found_query_issue:
-                    passed_count += 1
+        report = run_attacks_on_handoff(handoff, repo_path_str)
     finally:
         stop_app(container_id)
-
-    confirmed_count = sum(1 for f in findings if f["status"] == "confirmed")
-    suspected_count = sum(1 for f in findings if f["status"] == "suspected")
-
-    report = {
-        "repo_path": str(Path(repo_path_str).resolve()),
-        "app_url": app_url,
-        "summary": {
-            "total_checks": total_checks,
-            "passed": passed_count,
-            "confirmed": confirmed_count,
-            "suspected": suspected_count,
-            "could_not_test": len(could_not_test),
-        },
-        "findings": findings,
-        "could_not_test": could_not_test,
-    }
 
     out_path = Path(output_path_str)
     out_path.parent.mkdir(parents=True, exist_ok=True)

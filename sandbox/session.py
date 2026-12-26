@@ -492,6 +492,32 @@ def _provision_user(
     }, None
 
 
+def provision_test_users(
+    app_url: str,
+    routes: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]] | None, str | None, str | None]:
+    """Discover auth endpoints and create fresh userA and userB on a running app."""
+    signup_route, login_route, identity_field, password_field = detect_auth_endpoints(routes)
+    if not signup_route or not login_route:
+        return None, "discover", "Could not detect both signup and login routes"
+
+    users: list[dict[str, Any]] = []
+    for label in ("userA", "userB"):
+        user_obj, err = _provision_user(
+            label=label,
+            app_url=app_url,
+            signup_path=signup_route["path"],
+            login_path=login_route["path"],
+            identity_field=identity_field,
+            password_field=password_field,
+        )
+        if err or user_obj is None:
+            return None, "signup", err or f"Failed to provision {label}"
+        users.append(user_obj)
+
+    return users, None, None
+
+
 def run_session(
     repo_path_str: str,
     *,

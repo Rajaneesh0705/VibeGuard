@@ -116,13 +116,13 @@ def _record_grouped_finding(
             ]
 
 
-def run_input_tests(
+def run_inputs_on_handoff(
+    handoff: dict[str, Any],
     repo_path_str: str,
     *,
     env_vars: list[str] | None = None,
-    output_path_str: str = "output/findings_inputs.json",
 ) -> dict[str, Any]:
-    """Boot app, run input abuse tests, restart on crash, write findings_inputs.json, and stop app."""
+    """Run input abuse tests against an already-running app; restarts if crashed."""
     repo_path = Path(repo_path_str).resolve()
     llm_libs = _detect_llm_libraries(repo_path)
     not_tested: list[dict[str, Any]] = []
@@ -135,16 +135,6 @@ def run_input_tests(
             }
         )
 
-    session_res = run_session(str(repo_path), env_vars=env_vars)
-    if not session_res["success"]:
-        return {
-            "success": False,
-            "error": session_res.get("error"),
-            "stage_failed": session_res.get("stage_failed"),
-            "findings_path": None,
-        }
-
-    handoff = json.loads(Path(session_res["handoff_path"]).read_text(encoding="utf-8"))
     app_url: str = handoff["app_url"]
     container_id: str = handoff["container_id"]
     routes: list[dict[str, Any]] = handoff["routes"]
@@ -186,6 +176,8 @@ def run_input_tests(
             app_url = new_handoff["app_url"]
             container_id = new_handoff["container_id"]
             user_a = new_handoff["users"][0]
+            handoff["app_url"] = app_url
+            handoff["container_id"] = container_id
         return True
 
     def evaluate_response(
@@ -265,173 +257,170 @@ def run_input_tests(
 
         passed_count += 1
 
-    try:
-        signup_route, login_route, _id_field, _pw_field = detect_auth_endpoints(routes)
-        resources = group_id_resources(routes)
-        create_by_base = {r["base_path"]: r["create"] for r in resources if r["create"]}
-        read_by_base = {r["base_path"]: r["read"] for r in resources if r["read"]}
-        route_set = {(r["method"], r["path"]) for r in routes}
+    signup_route, login_route, _id_field, _pw_field = detect_auth_endpoints(routes)
+    resources = group_id_resources(routes)
+    create_by_base = {r["base_path"]: r["create"] for r in resources if r["create"]}
+    read_by_base = {r["base_path"]: r["read"] for r in resources if r["read"]}
+    route_set = {(r["method"], r["path"]) for r in routes}
 
-        for route in routes:
-            method = route["method"]
-            path = route["path"]
-            body_fields = route.get("body_fields", [])
-            path_params = route.get("path_params", [])
-            query_params = route.get("query_params", [])
+    for route in routes:
+        method = route["method"]
+        path = route["path"]
+        body_fields = route.get("body_fields", [])
+        path_params = route.get("path_params", [])
+        query_params = route.get("query_params", [])
 
-            is_auth_pub = bool(
-                (signup_route and method == signup_route["method"] and path == signup_route["path"])
-                or (login_route and method == login_route["method"] and path == login_route["path"])
-            )
-            headers = {} if (is_auth_pub or not route.get("auth_required")) else user_a["auth_headers"]
+        is_auth_pub = bool(
+            (signup_route and method == signup_route["method"] and path == signup_route["path"])
+            or (login_route and method == login_route["method"] and path == login_route["path"])
+        )
+        headers = {} if (is_auth_pub or not route.get("auth_required")) else user_a["auth_headers"]
 
-            def get_target_url() -> str:
-                if not path_params:
-                    return f"{app_url}{path}"
-                base_path = re.sub(r"/:[A-Za-z_][\w]*$", "", path) or "/"
-                rec_id = None
-                if base_path in create_by_base:
-                    rec_id, _m, _r = create_marker_record(app_url, create_by_base[base_path], path_params[0], user_a)
-                return resolve_item_url(app_url, path, path_params[0], rec_id or "1")
+        def get_target_url() -> str:
+            if not path_params:
+                return f"{app_url}{path}"
+            base_path = re.sub(r"/:[A-Za-z_][\w]*$", "", path) or "/"
+            rec_id = None
+            if base_path in create_by_base:
+                rec_id, _m, _r = create_marker_record(app_url, create_by_base[base_path], path_params[0], user_a)
+            return resolve_item_url(app_url, path, path_params[0], rec_id or "1")
 
-            def make_read_back(route_path: str, fallback_id: str | None = None):
-                base_path = re.sub(r"/:[A-Za-z_][\w]*$", "", route_path) or "/"
-                read_route = read_by_base.get(base_path)
-                if read_route is None:
+        def make_read_back(route_path: str, fallback_id: str | None = None):
+            base_path = re.sub(r"/:[A-Za-z_][\w]*$", "", route_path) or "/"
+            read_route = read_by_base.get(base_path)
+            if read_route is None:
+                return None
+            param = read_route.get("path_params", ["id"])[0] if read_route.get("path_params") else "id"
+
+            def _read_back(atk_resp: dict[str, Any]) -> dict[str, Any] | None:
+                rec_id = extract_record_id(atk_resp.get("body_json"), param) or fallback_id
+                if not rec_id:
                     return None
-                param = read_route.get("path_params", ["id"])[0] if read_route.get("path_params") else "id"
+                url = resolve_item_url(app_url, read_route["path"], param, rec_id)
+                return http_request("GET", url, headers=user_a["auth_headers"])
 
-                def _read_back(atk_resp: dict[str, Any]) -> dict[str, Any] | None:
-                    rec_id = extract_record_id(atk_resp.get("body_json"), param) or fallback_id
-                    if not rec_id:
-                        return None
-                    url = resolve_item_url(app_url, read_route["path"], param, rec_id)
-                    return http_request("GET", url, headers=user_a["auth_headers"])
+            return _read_back
 
-                return _read_back
+        # 1. Body field abuse + malformed JSON
+        if method in ("POST", "PUT", "PATCH"):
+            target_url = get_target_url()
+            ctrl_payload = build_payload(body_fields, "vg_input_ctrl")
+            control_resp = http_request(method, target_url, headers=headers, body=ctrl_payload)
 
-            # 1. Body field abuse + malformed JSON
-            if method in ("POST", "PUT", "PATCH"):
-                target_url = get_target_url()
-                ctrl_payload = build_payload(body_fields, "vg_input_ctrl")
-                control_resp = http_request(method, target_url, headers=headers, body=ctrl_payload)
+            # Malformed JSON test
+            total_checks += 1
+            mal_resp = http_request(method, target_url, headers=headers, raw_body="{bad json")
+            evaluate_response(
+                location=f"{method} {path} (body)",
+                case_label="malformed_json",
+                expect_invalid_accepted=True,
+                control_resp=control_resp,
+                attack_resp=mal_resp,
+            )
 
-                # Malformed JSON test
-                total_checks += 1
-                mal_resp = http_request(method, target_url, headers=headers, raw_body="{bad json")
-                evaluate_response(
-                    location=f"{method} {path} (body)",
-                    case_label="malformed_json",
-                    expect_invalid_accepted=True,
-                    control_resp=control_resp,
-                    attack_resp=mal_resp,
-                )
-
-                for field in body_fields:
-                    cases: list[tuple[str, Any, bool]] = [
-                        ("missing", "__OMIT__", False),
-                        ("empty", "", False),
-                        ("whitespace_only", "   \t\n", False),
-                        ("null", None, True),
-                        ("wrong_type", {"unexpected": [1, 2, 3]}, True),
-                        ("very_long_1mb", ONE_MB_STRING, False),
-                        ("special_unicode", SPECIAL_UNICODE, False),
-                    ]
-                    for case_name, val, invalid_if_2xx in cases:
-                        total_checks += 1
-                        payload = dict(build_payload(body_fields, f"vg_inp_{case_name}"))
-                        if val == "__OMIT__":
-                            payload.pop(field, None)
-                        else:
-                            payload[field] = val
-                        call_url = get_target_url()
-                        fallback_id = call_url.rsplit("/", 1)[-1] if path_params else None
-                        resp = http_request(
-                            method,
-                            call_url,
-                            headers=headers,
-                            body=payload,
-                            timeout=10.0 if case_name == "very_long_1mb" else 5.0,
-                        )
-                        evaluate_response(
-                            location=f"{method} {path} (body.{field})",
-                            case_label=case_name,
-                            expect_invalid_accepted=invalid_if_2xx,
-                            control_resp=control_resp,
-                            attack_resp=resp,
-                            read_back_fn=make_read_back(path, fallback_id),
-                        )
-
-            # 2. Path parameter abuse
-            for param in path_params:
-                base_path = re.sub(r"/:[A-Za-z_][\w]*$", "", path) or "/"
-                collides_with_base = (method, base_path) in route_set
-                ctrl_url = resolve_item_url(app_url, path, param, "1")
-                control_resp = http_request(method, ctrl_url, headers=headers)
-                path_cases: list[tuple[str, str, bool]] = [
-                    ("missing", "", True),
-                    ("empty", "", True),
-                    ("whitespace_only", "   ", True),
-                    ("null", "null", True),
-                    ("wrong_type", "not_an_id_abc", True),
-                    ("very_long", LONG_URL_STRING, True),
-                    ("special_unicode", SPECIAL_UNICODE, True),
+            for field in body_fields:
+                cases: list[tuple[str, Any, bool]] = [
+                    ("missing", "__OMIT__", False),
+                    ("empty", "", False),
+                    ("whitespace_only", "   \t\n", False),
+                    ("null", None, True),
+                    ("wrong_type", {"unexpected": [1, 2, 3]}, True),
+                    ("very_long_1mb", ONE_MB_STRING, False),
+                    ("special_unicode", SPECIAL_UNICODE, False),
                 ]
-                for case_name, raw_val, invalid_if_2xx in path_cases:
-                    if case_name in ("missing", "empty") and collides_with_base:
-                        skipped.append(
-                            {
-                                "location": f"{method} {path} (:{param})",
-                                "case": case_name,
-                                "status": "skipped",
-                                "reason": f"Resulting URL matches existing route {method} {base_path}",
-                            }
-                        )
-                        continue
+                for case_name, val, invalid_if_2xx in cases:
                     total_checks += 1
-                    encoded = urllib.parse.quote(raw_val, safe="")
-                    atk_url = resolve_item_url(app_url, path, param, encoded)
-                    resp = http_request(method, atk_url, headers=headers)
+                    payload = dict(build_payload(body_fields, f"vg_inp_{case_name}"))
+                    if val == "__OMIT__":
+                        payload.pop(field, None)
+                    else:
+                        payload[field] = val
+                    call_url = get_target_url()
+                    fallback_id = call_url.rsplit("/", 1)[-1] if path_params else None
+                    resp = http_request(
+                        method,
+                        call_url,
+                        headers=headers,
+                        body=payload,
+                        timeout=10.0 if case_name == "very_long_1mb" else 5.0,
+                    )
                     evaluate_response(
-                        location=f"{method} {path} (:{param})",
+                        location=f"{method} {path} (body.{field})",
                         case_label=case_name,
                         expect_invalid_accepted=invalid_if_2xx,
                         control_resp=control_resp,
                         attack_resp=resp,
+                        read_back_fn=make_read_back(path, fallback_id),
                     )
 
-            # 3. Query parameter abuse
-            for qparam in query_params:
-                base_url = get_target_url()
-                control_resp = http_request(method, f"{base_url}?{qparam}=vg_ctrl", headers=headers)
-                query_cases: list[tuple[str, str]] = [
-                    ("missing", ""),
-                    ("empty", f"{qparam}="),
-                    ("whitespace_only", f"{qparam}={urllib.parse.quote('   \t\n', safe='')}"),
-                    ("null", f"{qparam}=null"),
-                    ("wrong_type", f"{qparam}[]=1&{qparam}[]=2"),
-                    ("very_long", f"{qparam}={LONG_URL_STRING}"),
-                    ("special_unicode", f"{qparam}={urllib.parse.quote(SPECIAL_UNICODE, safe='')}"),
-                ]
-                for case_name, qs in query_cases:
-                    total_checks += 1
-                    atk_url = f"{base_url}?{qs}" if qs else base_url
-                    resp = http_request(method, atk_url, headers=headers)
-                    evaluate_response(
-                        location=f"{method} {path} (?{qparam})",
-                        case_label=case_name,
-                        expect_invalid_accepted=False,
-                        control_resp=control_resp,
-                        attack_resp=resp,
+        # 2. Path parameter abuse
+        for param in path_params:
+            base_path = re.sub(r"/:[A-Za-z_][\w]*$", "", path) or "/"
+            collides_with_base = (method, base_path) in route_set
+            ctrl_url = resolve_item_url(app_url, path, param, "1")
+            control_resp = http_request(method, ctrl_url, headers=headers)
+            path_cases: list[tuple[str, str, bool]] = [
+                ("missing", "", True),
+                ("empty", "", True),
+                ("whitespace_only", "   ", True),
+                ("null", "null", True),
+                ("wrong_type", "not_an_id_abc", True),
+                ("very_long", LONG_URL_STRING, True),
+                ("special_unicode", SPECIAL_UNICODE, True),
+            ]
+            for case_name, raw_val, invalid_if_2xx in path_cases:
+                if case_name in ("missing", "empty") and collides_with_base:
+                    skipped.append(
+                        {
+                            "location": f"{method} {path} (:{param})",
+                            "case": case_name,
+                            "status": "skipped",
+                            "reason": f"Resulting URL matches existing route {method} {base_path}",
+                        }
                     )
-    finally:
-        stop_app(container_id)
+                    continue
+                total_checks += 1
+                encoded = urllib.parse.quote(raw_val, safe="")
+                atk_url = resolve_item_url(app_url, path, param, encoded)
+                resp = http_request(method, atk_url, headers=headers)
+                evaluate_response(
+                    location=f"{method} {path} (:{param})",
+                    case_label=case_name,
+                    expect_invalid_accepted=invalid_if_2xx,
+                    control_resp=control_resp,
+                    attack_resp=resp,
+                )
+
+        # 3. Query parameter abuse
+        for qparam in query_params:
+            base_url = get_target_url()
+            control_resp = http_request(method, f"{base_url}?{qparam}=vg_ctrl", headers=headers)
+            query_cases: list[tuple[str, str]] = [
+                ("missing", ""),
+                ("empty", f"{qparam}="),
+                ("whitespace_only", f"{qparam}={urllib.parse.quote('   \t\n', safe='')}"),
+                ("null", f"{qparam}=null"),
+                ("wrong_type", f"{qparam}[]=1&{qparam}[]=2"),
+                ("very_long", f"{qparam}={LONG_URL_STRING}"),
+                ("special_unicode", f"{qparam}={urllib.parse.quote(SPECIAL_UNICODE, safe='')}"),
+            ]
+            for case_name, qs in query_cases:
+                total_checks += 1
+                atk_url = f"{base_url}?{qs}" if qs else base_url
+                resp = http_request(method, atk_url, headers=headers)
+                evaluate_response(
+                    location=f"{method} {path} (?{qparam})",
+                    case_label=case_name,
+                    expect_invalid_accepted=False,
+                    control_resp=control_resp,
+                    attack_resp=resp,
+                )
 
     findings = list(grouped_findings.values())
     confirmed_count = sum(1 for f in findings if f["status"] == "confirmed")
     suspected_count = sum(1 for f in findings if f["status"] == "suspected")
 
-    report = {
+    return {
         "repo_path": str(repo_path),
         "app_url": app_url,
         "summary": {
@@ -446,6 +435,29 @@ def run_input_tests(
         "skipped": skipped,
         "not_tested": not_tested,
     }
+
+
+def run_input_tests(
+    repo_path_str: str,
+    *,
+    env_vars: list[str] | None = None,
+    output_path_str: str = "output/findings_inputs.json",
+) -> dict[str, Any]:
+    """Boot app, run input abuse tests, restart on crash, write findings_inputs.json, and stop app."""
+    session_res = run_session(repo_path_str, env_vars=env_vars)
+    if not session_res["success"]:
+        return {
+            "success": False,
+            "error": session_res.get("error"),
+            "stage_failed": session_res.get("stage_failed"),
+            "findings_path": None,
+        }
+
+    handoff = json.loads(Path(session_res["handoff_path"]).read_text(encoding="utf-8"))
+    try:
+        report = run_inputs_on_handoff(handoff, repo_path_str, env_vars=env_vars)
+    finally:
+        stop_app(handoff["container_id"])
 
     out_path = Path(output_path_str)
     out_path.parent.mkdir(parents=True, exist_ok=True)

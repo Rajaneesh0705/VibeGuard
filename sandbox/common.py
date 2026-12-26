@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import subprocess
 import urllib.error
 import urllib.request
 from typing import Any
@@ -211,6 +212,69 @@ def format_evidence_entry(resp: dict[str, Any] | None) -> dict[str, Any] | None:
     }
 
 
+def mask_text(text: str, secrets_to_mask: list[str]) -> str:
+    """Replace any secret values in text with '***'."""
+    masked = text
+    for secret in secrets_to_mask:
+        if secret and len(secret) >= 3:
+            masked = masked.replace(secret, "***")
+    return masked
+
+
+def mask_secrets(obj: Any, secrets_to_mask: list[str]) -> Any:
+    """Recursively mask secret values in strings, lists, and dicts."""
+    if isinstance(obj, str):
+        return mask_text(obj, secrets_to_mask)
+    if isinstance(obj, list):
+        return [mask_secrets(item, secrets_to_mask) for item in obj]
+    if isinstance(obj, dict):
+        return {k: mask_secrets(v, secrets_to_mask) for k, v in obj.items()}
+    return obj
+
+
+def get_app_log_excerpt(
+    container_id: str | None,
+    secrets_to_mask: list[str] | None = None,
+    max_lines: int = 20,
+) -> str:
+    """Fetch and mask the tail of container logs."""
+    if not container_id:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["docker", "logs", "--tail", str(max_lines), container_id],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        raw = (proc.stdout + proc.stderr).strip()
+    except (OSError, subprocess.SubprocessError):
+        raw = ""
+    return mask_text(raw, secrets_to_mask or [])
+
+
+def build_evidence(
+    *,
+    control_resp: dict[str, Any] | None = None,
+    attack_resp: dict[str, Any] | None = None,
+    verify_resp: dict[str, Any] | None = None,
+    steps: list[str] | None = None,
+    screenshot: str | None = None,
+    app_log_excerpt: str | None = None,
+) -> dict[str, Any]:
+    """Build standardized evidence dict (reusable by API and Playwright stages)."""
+    evidence: dict[str, Any] = {
+        "control_check": format_evidence_entry(control_resp),
+        "attack": format_evidence_entry(attack_resp),
+        "verification": format_evidence_entry(verify_resp),
+        "steps_to_reproduce": list(steps or []),
+        "screenshot": screenshot,
+    }
+    if app_log_excerpt is not None:
+        evidence["app_log_excerpt"] = app_log_excerpt
+    return evidence
+
+
 def make_finding(
     *,
     finding_id: str,
@@ -224,6 +288,8 @@ def make_finding(
     attack_resp: dict[str, Any],
     verify_resp: dict[str, Any] | None,
     steps: list[str],
+    screenshot: str | None = None,
+    app_log_excerpt: str | None = None,
 ) -> dict[str, Any]:
     """Build a standardized finding object."""
     return {
@@ -234,11 +300,13 @@ def make_finding(
         "title": title,
         "description": description,
         "location": location,
-        "evidence": {
-            "control_check": format_evidence_entry(control_resp),
-            "attack": format_evidence_entry(attack_resp),
-            "verification": format_evidence_entry(verify_resp),
-            "steps_to_reproduce": steps,
-        },
+        "evidence": build_evidence(
+            control_resp=control_resp,
+            attack_resp=attack_resp,
+            verify_resp=verify_resp,
+            steps=steps,
+            screenshot=screenshot,
+            app_log_excerpt=app_log_excerpt,
+        ),
         "fix_prompt": "",
     }
