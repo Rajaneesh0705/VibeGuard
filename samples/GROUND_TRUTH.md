@@ -23,3 +23,17 @@
   - Response (`200 OK`): `{ "token": "<jwt>", "user": { "id": <number>, "username": "<string>" } }`
 - **`POST /api/notes` and `PUT /api/notes/:id`**
   - Request body: `{ "title": "<string>", "content": "<string>" }` (`content` is optional and defaults to `""`)
+
+## `samples/vuln-app`
+
+### 1. Missing Authentication on `GET /api/users`
+
+- **Location:** `samples/vuln-app/server/index.js`
+- **Affected endpoint:** `GET /api/users`
+- **Behavior:** Does not apply `requireAuth` middleware and returns all registered users (`id`, `username`, `created_at`) to any unauthenticated caller (`200 OK`).
+
+### 2. SQL Injection on `GET /api/notes?q=...`
+
+- **Location:** `samples/vuln-app/server/index.js`
+- **Affected endpoint:** `GET /api/notes` (query parameter `q`)
+- **Behavior:** Interpolates `req.query.q` directly into a SQL `SELECT` query (`WHERE user_id = ${req.user.id} AND title LIKE '%${q}%'`) instead of using a parameterized placeholder. Sending `q=' OR '1'='1` bypasses the `user_id` filter (due to SQL `AND`/`OR` precedence) and returns other users' notes.

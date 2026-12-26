@@ -137,6 +137,37 @@ def _extract_body_fields(handler_src: str) -> list[str]:
     return fields
 
 
+def _extract_query_params(handler_src: str) -> list[str]:
+    params: list[str] = []
+    seen: set[str] = set()
+
+    def add_param(name: str) -> None:
+        clean = name.strip()
+        if clean and clean not in seen and re.fullmatch(r"[A-Za-z_$][\w$]*", clean):
+            seen.add(clean)
+            params.append(clean)
+
+    destruct_re = re.compile(r"\{([^{}]+)\}\s*=\s*req\.query\b")
+    for match in destruct_re.finditer(handler_src):
+        for part in match.group(1).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            left = part.split("=", 1)[0].strip()
+            key = left.split(":", 1)[0].strip()
+            add_param(key)
+
+    dot_re = re.compile(r"\breq\.query\??\.([A-Za-z_$][\w$]*)")
+    for match in dot_re.finditer(handler_src):
+        add_param(match.group(1))
+
+    bracket_re = re.compile(r"\breq\.query\[['\"]([A-Za-z_$][\w$]*)['\"]\]")
+    for match in bracket_re.finditer(handler_src):
+        add_param(match.group(1))
+
+    return params
+
+
 def _extract_path_params(path: str) -> list[str]:
     params: list[str] = []
     for match in re.finditer(r":([A-Za-z_][\w]*)|\{([A-Za-z_][\w]*)\}", path):
@@ -223,6 +254,7 @@ def _scan_express_files(repo_path: Path) -> list[dict[str, Any]]:
                 )
 
             body_fields = _extract_body_fields(handler_src)
+            query_params = _extract_query_params(handler_src)
             path_params = _extract_path_params(full_path)
 
             key = (method, full_path)
@@ -231,6 +263,7 @@ def _scan_express_files(repo_path: Path) -> list[dict[str, Any]]:
                     "method": method,
                     "path": full_path,
                     "path_params": path_params,
+                    "query_params": query_params,
                     "body_fields": body_fields,
                     "auth_required": auth_required,
                 }
@@ -239,6 +272,9 @@ def _scan_express_files(repo_path: Path) -> list[dict[str, Any]]:
                 for field in body_fields:
                     if field not in existing["body_fields"]:
                         existing["body_fields"].append(field)
+                for qparam in query_params:
+                    if qparam not in existing.setdefault("query_params", []):
+                        existing["query_params"].append(qparam)
                 existing["auth_required"] = existing["auth_required"] or auth_required
 
     return list(routes.values())
@@ -270,12 +306,18 @@ def _parse_openapi_spec(spec: dict[str, Any]) -> list[dict[str, Any]]:
                         if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
                             body_fields = list(schema["properties"].keys())
 
+            query_params: list[str] = []
+            for param in op.get("parameters", []) if isinstance(op.get("parameters"), list) else []:
+                if isinstance(param, dict) and param.get("in") == "query" and isinstance(param.get("name"), str):
+                    query_params.append(param["name"])
+
             auth_required = bool(op.get("security")) if "security" in op else global_security
             discovered.append(
                 {
                     "method": method_key.upper(),
                     "path": norm_path,
                     "path_params": _extract_path_params(norm_path),
+                    "query_params": query_params,
                     "body_fields": body_fields,
                     "auth_required": auth_required,
                 }
@@ -326,6 +368,9 @@ def discover_routes(repo_path: Path, app_url: str | None = None) -> list[dict[st
             for field in route["body_fields"]:
                 if field not in existing["body_fields"]:
                     existing["body_fields"].append(field)
+            for qparam in route.get("query_params", []):
+                if qparam not in existing.setdefault("query_params", []):
+                    existing["query_params"].append(qparam)
             existing["auth_required"] = existing["auth_required"] or route["auth_required"]
 
     return list(merged.values())
