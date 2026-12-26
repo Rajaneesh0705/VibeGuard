@@ -96,6 +96,47 @@ class TestStaticAndUnifiedScan(unittest.TestCase):
             self.assertNotIn("super_real_secret_value_123", all_json)
             self.assertNotIn("sk-1234567890abcdefghijklmnop", all_json)
 
+    def test_js_secret_variants_and_protected_router(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "server.js").write_text(
+                "const express = require('express');\n"
+                "const app = express();\n"
+                "const JWT_SECRET = 'change-me';\n"
+                "const REAL_SECRET = 'super_hardcoded_secret_987654';\n"
+                "const AWS_KEY = 'AKIA1234567890ABCDEF';\n"
+                "app.get('/health', (req, res) => res.json({ok:true}));\n"
+                "app.get('/api/users', (req, res) => res.json([]));\n"
+                "app.get('/api/private', requireAuth, (req, res) => res.json([]));\n"
+                "const router = express.Router();\n"
+                "app.use('/api/protected', requireAuth, router);\n"
+                "router.get('/secret-data', (req, res) => res.json({ok:true}));\n",
+                encoding="utf-8",
+            )
+            res = scan_static(root)
+            findings = res["findings"]
+            self.assertFalse(any(":3" in f["location"] and "Secret" in f["category"] for f in findings))
+            self.assertTrue(any(":4" in f["location"] and "Secret" in f["category"] for f in findings))
+            self.assertTrue(any(":5" in f["location"] and "Secret" in f["category"] for f in findings))
+            self.assertFalse(any(":6" in f["location"] and f["category"] == "Missing Authentication" for f in findings))
+            self.assertTrue(any(":7" in f["location"] and f["category"] == "Missing Authentication" for f in findings))
+            self.assertFalse(any(":8" in f["location"] and f["category"] == "Missing Authentication" for f in findings))
+            self.assertFalse(any(":11" in f["location"] and f["category"] == "Missing Authentication" for f in findings))
+
+    def test_empty_and_malformed_manifests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty = scan(root, out_dir=root / "out", offline=True)
+            self.assertEqual(empty["status"], "completed")
+            self.assertEqual(empty["counts"]["total_findings"], 0)
+            (root / "package.json").write_text("{bad json", encoding="utf-8")
+            (root / "package-lock.json").write_text(
+                json.dumps({"lockfileVersion": 1, "dependencies": {"lodash": {"version": "4.17.20"}, "@types/node": {"version": "20.0.0"}}}),
+                encoding="utf-8",
+            )
+            deps = scan_dependencies(root, offline=True)
+            self.assertEqual(deps["dependency_count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

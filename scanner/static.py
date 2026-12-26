@@ -62,10 +62,15 @@ SEMGREP_FALLBACK_PATTERNS: list[tuple[str, str, str, re.Pattern[str], str]] = [
         "vibeguard.hardcoded-jwt-secret",
         "Hardcoded Secret",
         "medium",
-        re.compile(r"(?i)\b(?:jwt_?secret|secret_?key|api_?key|auth_?secret)\b\s*[:=]\s*[\"'][A-Za-z0-9_\-./+=!@#$%^&*]{8,}[\"']"),
+        re.compile(r"(?i)\b[A-Za-z0-9_]*(?:jwt_?secret|secret_?key|api_?key|auth_?secret|client_?secret|access_?token|private_?key|_secret|password)\b\s*[:=]\s*[\"'][A-Za-z0-9_\-./+=!@#$%^&*]{8,}[\"']"),
         "Hardcoded secret literal assigned to a secret/key variable.",
     ),
 ]
+
+AUTH_MOUNT_RE = re.compile(
+    r"\b[A-Za-z_$][\w$]*\.use\s*\([^;\n]*(?:auth|jwt|protect|verify|session|guard|login)[^;\n]*,\s*([A-Za-z_$][\w$]*)\s*\)",
+    re.IGNORECASE,
+)
 
 # Custom config / DB rules (Supabase SQL, Firebase rules, committed .env)
 SUPABASE_RLS_OFF_RE = re.compile(r"(?i)\bALTER\s+TABLE\s+([A-Za-z0-9_.\"]+)\s+DISABLE\s+ROW\s+LEVEL\s+SECURITY\b")
@@ -76,6 +81,22 @@ ENV_SECRET_LINE_RE = re.compile(r"^\s*([A-Z0-9_]*(?:SECRET|TOKEN|KEY|PASSWORD|PA
 PLACEHOLDER_VALUES = {"", "change-me", "changeme", "change-me-in-production", "your-secret-here", "replace-me", "xxx", "todo", "example"}
 
 CODE_EXTENSIONS = {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".py"}
+
+
+def _collect_auth_mounted_routers(repo_path: Path) -> set[str]:
+    """Find Express router variable names mounted behind auth middleware via .use(..., auth, router)."""
+    protected: set[str] = set()
+    for path in iter_repo_files(repo_path, suffixes={".js", ".mjs", ".cjs", ".ts"}):
+        rel = relative_posix(repo_path, path)
+        if rel.startswith(("client/", "frontend/", "public/")):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for m in AUTH_MOUNT_RE.finditer(text):
+            protected.add(m.group(1))
+    return protected
 
 
 def _line_number_at(text: str, offset: int) -> int:
@@ -117,7 +138,11 @@ def _is_public_or_static_route(raw_path: str) -> bool:
     return bool(PUBLIC_ROUTE_PATHS.match(raw_path))
 
 
-def _filter_semgrep_finding(result: dict[str, Any], repo_path: Path) -> dict[str, Any] | None:
+def _filter_semgrep_finding(
+    result: dict[str, Any],
+    repo_path: Path,
+    protected_routers: set[str] | None = None,
+) -> dict[str, Any] | None:
     check_id = str(result.get("check_id", ""))
     path_str = str(result.get("path", ""))
     file_path = Path(path_str)
@@ -143,14 +168,21 @@ def _filter_semgrep_finding(result: dict[str, Any], repo_path: Path) -> dict[str
     if check_id.endswith("vibeguard.js.express-route-no-auth"):
         if rel.startswith(("client/", "frontend/", "public/")):
             return None
-        route_match = re.search(r"\.(get|post|put|patch|delete)\s*\(\s*['\"]([^'\"]*)['\"]", lines_text, re.IGNORECASE)
+        route_match = re.search(
+            r"\b([A-Za-z_$][\w$]*)\.(get|post|put|patch|delete)\s*\(\s*['\"]([^'\"]*)['\"]",
+            lines_text,
+            re.IGNORECASE,
+        )
         if route_match:
-            raw_route_path = route_match.group(2)
+            target_obj = route_match.group(1)
+            raw_route_path = route_match.group(3)
+            if protected_routers and target_obj in protected_routers:
+                return None
             if _is_public_or_static_route(raw_route_path):
                 return None
             if AUTH_MW_RE.search(first_line.split("=>", 1)[0]):
                 return None
-            method = route_match.group(1).upper()
+            method = route_match.group(2).upper()
             title = f"Route {method} {raw_route_path} has no authentication middleware"
         else:
             title = str(extra.get("message") or check_id)
@@ -226,11 +258,12 @@ def run_semgrep(
     except json.JSONDecodeError as exc:
         return [], "failed", [f"semgrep produced invalid JSON: {exc}"]
 
+    protected_routers = _collect_auth_mounted_routers(repo_path)
     findings: list[dict[str, Any]] = []
     for res in payload.get("results") or []:
         if not isinstance(res, dict):
             continue
-        parsed = _filter_semgrep_finding(res, repo_path)
+        parsed = _filter_semgrep_finding(res, repo_path, protected_routers=protected_routers)
         if parsed is not None:
             findings.append(parsed)
 
@@ -458,6 +491,7 @@ def run_custom_config_and_route_checks(
             )
 
     # 5. Express missing-auth routes (always run on server JS/TS to catch cases regex/Semgrep miss)
+    protected_routers = _collect_auth_mounted_routers(repo_path)
     for code_file in iter_repo_files(repo_path, suffixes={".js", ".mjs", ".cjs", ".ts"}):
         rel = relative_posix(repo_path, code_file)
         if rel.startswith(("client/", "frontend/", "public/")):
@@ -468,6 +502,9 @@ def run_custom_config_and_route_checks(
             continue
         for pattern in (EXPRESS_ROUTE_NO_MW_RE, EXPRESS_ROUTE_GENERIC_FN_RE):
             for match in pattern.finditer(text):
+                obj_match = re.match(r"\s*([A-Za-z_$][\w$]*)\.", match.group(0))
+                if obj_match and obj_match.group(1) in protected_routers:
+                    continue
                 method = match.group(1).upper()
                 raw_path = match.group(2)
                 if _is_public_or_static_route(raw_path):

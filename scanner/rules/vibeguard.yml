@@ -37,7 +37,7 @@ rules:
       category: Hardcoded Secret
       cwe: CWE-798
     patterns:
-      - pattern-regex: (?i)\b(?:jwt_?secret|api_?key|secret_?key|access_?token|private_?key|auth_?secret)\b\s*[:=]\s*["'][A-Za-z0-9_\-./+=!@#$%^&*]{8,}["']
+      - pattern-regex: (?i)\b[A-Za-z0-9_]*(?:jwt_?secret|api_?key|secret_?key|access_?token|private_?key|auth_?secret|client_?secret|_secret|password)\b\s*[:=]\s*["'][A-Za-z0-9_\-./+=!@#$%^&*]{8,}["']
 
   - id: vibeguard.js.missing-input-validation-orm
     message: Request body passed directly to database write/query without explicit field picking or schema validation.
@@ -111,7 +111,7 @@ rules:
       category: Hardcoded Secret
       cwe: CWE-798
     patterns:
-      - pattern-regex: (?i)\b(?:jwt_?secret|secret_?key|api_?key|auth_?secret)\b\s*=\s*["'][A-Za-z0-9_\-./+=!@#$%^&*]{8,}["']
+      - pattern-regex: (?i)\b[A-Za-z0-9_]*(?:jwt_?secret|secret_?key|api_?key|auth_?secret|client_?secret|access_?token|private_?key|_secret|password)\b\s*=\s*["'][A-Za-z0-9_\-./+=!@#$%^&*]{8,}["']
 
   - id: vibeguard.js.express-route-no-auth
     message: Express API route appears to be defined without authentication middleware.
