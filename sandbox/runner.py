@@ -1,4 +1,4 @@
-"""Sandbox runner that builds and boots target apps in Docker."""
+"""Sandbox runner that builds and boots untrusted target apps in isolated Docker containers."""
 
 from __future__ import annotations
 
@@ -22,8 +22,17 @@ from typing import Any
 SUPPORTED_LTS_MAJORS = (20, 22, 24)
 DEFAULT_NODE_MAJOR = 22
 CONTAINER_PORT = 3000
-HEALTH_TIMEOUT_SECONDS = 30.0
+BUILD_TIMEOUT_SECONDS = 300.0
+BOOT_TIMEOUT_SECONDS = 30.0
+MAX_LIFETIME_SECONDS = 1800
 HEALTH_POLL_INTERVAL_SECONDS = 0.5
+
+MEMORY_LIMIT = "512m"
+CPU_LIMIT = "1"
+PIDS_LIMIT = "128"
+NON_ROOT_UID_GID = "1000:1000"
+
+MANAGED_LABEL = "vibeguard.managed=true"
 
 IGNORED_DIRS = {"node_modules", "dist", ".git", "data", "__pycache__"}
 IGNORED_FILE_PATTERNS = (
@@ -138,7 +147,7 @@ def _copy_ignore(_directory: str, entries: list[str]) -> set[str]:
 
 
 def stage_build_context(repo_path: Path, pkg: dict[str, Any], temp_dir: Path) -> Path:
-    """Copy filtered repo files into temp_dir/context and generate Dockerfile."""
+    """Copy filtered repo files into temp_dir/context and generate hardened Dockerfile."""
     context_dir = temp_dir / "context"
     shutil.copytree(repo_path, context_dir, ignore=_copy_ignore)
 
@@ -157,15 +166,21 @@ def stage_build_context(repo_path: Path, pkg: dict[str, Any], temp_dir: Path) ->
     if "build" in scripts:
         lines.append("RUN npm run build")
 
-    lines.append("ENV NODE_ENV=production")
-    lines.append(f"EXPOSE {CONTAINER_PORT}")
+    lines.extend([
+        "RUN mkdir -p /app/data && chown -R node:node /app",
+        "USER node",
+        "ENV NODE_ENV=production",
+        f"EXPOSE {CONTAINER_PORT}",
+    ])
 
     if "start" in scripts:
-        lines.append('CMD ["npm", "start"]')
+        cmd = ["timeout", "--signal=TERM", "--kill-after=10", str(MAX_LIFETIME_SECONDS), "npm", "start"]
     elif (context_dir / "server" / "index.js").is_file():
-        lines.append('CMD ["node", "server/index.js"]')
+        cmd = ["timeout", "--signal=TERM", "--kill-after=10", str(MAX_LIFETIME_SECONDS), "node", "server/index.js"]
     else:
-        lines.append('CMD ["node", "index.js"]')
+        cmd = ["timeout", "--signal=TERM", "--kill-after=10", str(MAX_LIFETIME_SECONDS), "node", "index.js"]
+
+    lines.append(f"CMD {json.dumps(cmd)}")
 
     dockerfile_path = temp_dir / "Dockerfile"
     dockerfile_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -195,11 +210,21 @@ def _get_container_logs(container_id: str) -> str:
         return ""
 
 
-def _remove_container(container_id: str | None) -> None:
-    if not container_id:
-        return
+def _cleanup_run_resources(run_id: str) -> None:
+    """Remove all containers and networks tagged with vibeguard.run=<run_id>."""
     try:
-        _run_docker(["rm", "-f", container_id], timeout=15)
+        ps_proc = _run_docker(["ps", "-aq", "--filter", f"label=vibeguard.run={run_id}"], timeout=10)
+        cids = [line.strip() for line in ps_proc.stdout.splitlines() if line.strip()]
+        if cids:
+            _run_docker(["rm", "-f", *cids], timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    try:
+        net_proc = _run_docker(["network", "ls", "-q", "--filter", f"label=vibeguard.run={run_id}"], timeout=10)
+        nids = [line.strip() for line in net_proc.stdout.splitlines() if line.strip()]
+        if nids:
+            _run_docker(["network", "rm", *nids], timeout=15)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -241,8 +266,94 @@ def _wait_for_health(app_url: str, container_id: str, timeout_seconds: float) ->
     return False, f"Timed out waiting for {app_url}/health after {timeout_seconds:.0f}s"
 
 
-def start_app(repo_path_str: str, timeout_seconds: float = HEALTH_TIMEOUT_SECONDS) -> dict[str, Any]:
-    """Detect stack, build Docker image, start container, and wait for health."""
+def _parse_env_vars(env_list: list[str] | None) -> tuple[list[tuple[str, str]], str | None]:
+    parsed: list[tuple[str, str]] = []
+    for item in env_list or []:
+        if "=" not in item:
+            return [], f"Invalid --env format (expected KEY=VALUE): {item.split('=', 1)[0]}"
+        key, value = item.split("=", 1)
+        if not key or any(ch.isspace() for ch in key):
+            return [], "Invalid --env variable name"
+        parsed.append((key, value))
+    return parsed, None
+
+
+def _start_proxy_container(
+    *,
+    run_id: str,
+    net_name: str,
+    app_name: str,
+    host_port: int,
+    base_image: str,
+) -> tuple[str | None, str | None]:
+    """Start a lightweight TCP proxy bridging 127.0.0.1:host_port to app_name:3000 on internal net."""
+    proxy_name = f"vibeguard-proxy-{run_id}"
+    proxy_script = (
+        "const net=require('net');"
+        f"net.createServer(c=>{{const s=net.connect({CONTAINER_PORT},'{app_name}');"
+        "c.pipe(s);s.pipe(c);"
+        "c.on('error',()=>s.destroy());s.on('error',()=>c.destroy());"
+        f"}}).listen({CONTAINER_PORT},'0.0.0.0');"
+    )
+
+    create_proc = _run_docker(
+        [
+            "create",
+            "--name",
+            proxy_name,
+            "--label",
+            MANAGED_LABEL,
+            "--label",
+            f"vibeguard.run={run_id}",
+            "--label",
+            "vibeguard.role=proxy",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--memory=64m",
+            "--memory-swap=64m",
+            "--pids-limit=32",
+            "--user",
+            NON_ROOT_UID_GID,
+            "-p",
+            f"127.0.0.1:{host_port}:{CONTAINER_PORT}",
+            base_image,
+            "timeout",
+            "--signal=TERM",
+            "--kill-after=10",
+            str(MAX_LIFETIME_SECONDS),
+            "node",
+            "-e",
+            proxy_script,
+        ],
+        timeout=30,
+    )
+    if create_proc.returncode != 0:
+        return None, (create_proc.stdout + create_proc.stderr).strip() or "Failed to create proxy container"
+
+    proxy_id = create_proc.stdout.strip()
+    conn_proc = _run_docker(["network", "connect", net_name, proxy_name], timeout=15)
+    if conn_proc.returncode != 0:
+        return None, (conn_proc.stdout + conn_proc.stderr).strip() or "Failed to connect proxy to internal network"
+
+    start_proc = _run_docker(["start", proxy_name], timeout=15)
+    if start_proc.returncode != 0:
+        return None, (start_proc.stdout + start_proc.stderr).strip() or "Failed to start proxy container"
+
+    return proxy_id, None
+
+
+def start_app(
+    repo_path_str: str,
+    *,
+    env_vars: list[str] | None = None,
+    build_timeout: float = BUILD_TIMEOUT_SECONDS,
+    boot_timeout: float = BOOT_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Detect stack, build Docker image, start hardened isolated container, and wait for health."""
+    parsed_env, env_err = _parse_env_vars(env_vars)
+    if env_err:
+        return _result(success=False, stage_failed="detect", error=env_err)
+
     repo_path = Path(repo_path_str).resolve()
     if not repo_path.is_dir():
         return _result(
@@ -260,16 +371,33 @@ def start_app(repo_path_str: str, timeout_seconds: float = HEALTH_TIMEOUT_SECOND
             error="unsupported stack: expected Node/Express with a Vite frontend",
         )
 
+    run_id = uuid.uuid4().hex[:12]
     temp_dir = Path(tempfile.mkdtemp(prefix="vibeguard-"))
-    container_id: str | None = None
+    base_image = select_node_image(pkg)
+    net_name = f"vibeguard-net-{run_id}"
+    app_name = f"vibeguard-app-{run_id}"
+    image_tag = f"vibeguard-img-{run_id}"
+
     try:
         dockerfile_path = stage_build_context(repo_path, pkg, temp_dir)
-        image_tag = f"vibeguard-{uuid.uuid4().hex[:12]}"
 
         try:
             build_proc = _run_docker(
-                ["build", "-t", image_tag, "-f", str(dockerfile_path), str(temp_dir / "context")],
-                timeout=300,
+                [
+                    "build",
+                    "--label",
+                    MANAGED_LABEL,
+                    "--label",
+                    f"vibeguard.run={run_id}",
+                    "--label",
+                    "vibeguard.role=image",
+                    "-t",
+                    image_tag,
+                    "-f",
+                    str(dockerfile_path),
+                    str(temp_dir / "context"),
+                ],
+                timeout=build_timeout,
             )
         except FileNotFoundError:
             return _result(
@@ -283,7 +411,7 @@ def start_app(repo_path_str: str, timeout_seconds: float = HEALTH_TIMEOUT_SECOND
                 success=False,
                 stack=stack,
                 stage_failed="build",
-                error="Docker build timed out",
+                error=f"Docker build timed out after {build_timeout:.0f}s",
             )
 
         build_logs = (build_proc.stdout + build_proc.stderr).strip()
@@ -296,40 +424,97 @@ def start_app(repo_path_str: str, timeout_seconds: float = HEALTH_TIMEOUT_SECOND
                 logs=build_logs,
             )
 
-        host_port = _find_free_port()
-        jwt_secret = secrets.token_hex(32)
-        run_proc = _run_docker(
+        net_proc = _run_docker(
             [
-                "run",
-                "-d",
-                "-p",
-                f"127.0.0.1:{host_port}:{CONTAINER_PORT}",
-                "-e",
-                f"PORT={CONTAINER_PORT}",
-                "-e",
-                f"JWT_SECRET={jwt_secret}",
-                image_tag,
+                "network",
+                "create",
+                "--internal",
+                "--label",
+                MANAGED_LABEL,
+                "--label",
+                f"vibeguard.run={run_id}",
+                "--label",
+                "vibeguard.role=network",
+                net_name,
             ],
-            timeout=30,
+            timeout=15,
         )
+        if net_proc.returncode != 0:
+            _cleanup_run_resources(run_id)
+            return _result(
+                success=False,
+                stack=stack,
+                stage_failed="run",
+                error="Failed to create internal Docker network",
+                logs=(net_proc.stdout + net_proc.stderr).strip(),
+            )
 
+        jwt_secret = secrets.token_hex(32)
+        run_args = [
+            "run",
+            "-d",
+            "--name",
+            app_name,
+            "--network",
+            net_name,
+            "--label",
+            MANAGED_LABEL,
+            "--label",
+            f"vibeguard.run={run_id}",
+            "--label",
+            "vibeguard.role=app",
+            f"--memory={MEMORY_LIMIT}",
+            f"--memory-swap={MEMORY_LIMIT}",
+            f"--cpus={CPU_LIMIT}",
+            f"--pids-limit={PIDS_LIMIT}",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--user",
+            NON_ROOT_UID_GID,
+            "-e",
+            f"PORT={CONTAINER_PORT}",
+            "-e",
+            f"JWT_SECRET={jwt_secret}",
+        ]
+        for key, value in parsed_env:
+            run_args.extend(["-e", f"{key}={value}"])
+        run_args.append(image_tag)
+
+        run_proc = _run_docker(run_args, timeout=30)
         if run_proc.returncode != 0:
-            run_logs = (run_proc.stdout + run_proc.stderr).strip()
+            _cleanup_run_resources(run_id)
             return _result(
                 success=False,
                 stack=stack,
                 stage_failed="run",
                 error=f"Docker run failed with exit code {run_proc.returncode}",
-                logs=run_logs or build_logs,
+                logs=build_logs,
             )
 
         container_id = run_proc.stdout.strip()
-        app_url = f"http://127.0.0.1:{host_port}"
+        host_port = _find_free_port()
+        _proxy_id, proxy_err = _start_proxy_container(
+            run_id=run_id,
+            net_name=net_name,
+            app_name=app_name,
+            host_port=host_port,
+            base_image=base_image,
+        )
+        if proxy_err:
+            _cleanup_run_resources(run_id)
+            return _result(
+                success=False,
+                stack=stack,
+                stage_failed="run",
+                error=proxy_err,
+                logs=build_logs,
+            )
 
-        healthy, health_err = _wait_for_health(app_url, container_id, timeout_seconds)
+        app_url = f"http://127.0.0.1:{host_port}"
+        healthy, health_err = _wait_for_health(app_url, container_id, boot_timeout)
         container_logs = _get_container_logs(container_id)
         if not healthy:
-            _remove_container(container_id)
+            _cleanup_run_resources(run_id)
             return _result(
                 success=False,
                 stack=stack,
@@ -350,9 +535,12 @@ def start_app(repo_path_str: str, timeout_seconds: float = HEALTH_TIMEOUT_SECOND
 
 
 def stop_app(container_id: str) -> dict[str, Any]:
-    """Stop and remove a running sandbox container."""
+    """Stop and remove the app container, its proxy container, and its internal network."""
     try:
-        proc = _run_docker(["rm", "-f", container_id], timeout=15)
+        inspect_proc = _run_docker(
+            ["inspect", "-f", "{{index .Config.Labels \"vibeguard.run\"}}", container_id],
+            timeout=10,
+        )
     except FileNotFoundError:
         return {
             "success": False,
@@ -363,19 +551,86 @@ def stop_app(container_id: str) -> dict[str, Any]:
         return {
             "success": False,
             "container_id": container_id,
-            "error": "Timed out stopping container",
+            "error": "Timed out inspecting container",
         }
 
-    if proc.returncode != 0:
+    if inspect_proc.returncode != 0:
         return {
             "success": False,
             "container_id": container_id,
-            "error": (proc.stdout + proc.stderr).strip() or f"Exit code {proc.returncode}",
+            "error": (inspect_proc.stdout + inspect_proc.stderr).strip() or f"Exit code {inspect_proc.returncode}",
         }
+
+    run_id = inspect_proc.stdout.strip()
+    if run_id:
+        _cleanup_run_resources(run_id)
+    else:
+        _run_docker(["rm", "-f", container_id], timeout=15)
+
     return {
         "success": True,
         "container_id": container_id,
         "error": None,
+    }
+
+
+def cleanup_resources() -> dict[str, Any]:
+    """Remove all containers, networks, and images labelled with vibeguard.managed=true."""
+    removed_containers: list[str] = []
+    removed_networks: list[str] = []
+    removed_images: list[str] = []
+    errors: list[str] = []
+
+    try:
+        ps_proc = _run_docker(["ps", "-aq", "--filter", f"label={MANAGED_LABEL}"], timeout=10)
+        cids = [line.strip() for line in ps_proc.stdout.splitlines() if line.strip()]
+        if cids:
+            rm_proc = _run_docker(["rm", "-f", *cids], timeout=30)
+            if rm_proc.returncode == 0:
+                removed_containers = cids
+            else:
+                errors.append((rm_proc.stdout + rm_proc.stderr).strip())
+
+        net_proc = _run_docker(["network", "ls", "-q", "--filter", f"label={MANAGED_LABEL}"], timeout=10)
+        nids = [line.strip() for line in net_proc.stdout.splitlines() if line.strip()]
+        if nids:
+            net_rm = _run_docker(["network", "rm", *nids], timeout=20)
+            if net_rm.returncode == 0:
+                removed_networks = nids
+            else:
+                errors.append((net_rm.stdout + net_rm.stderr).strip())
+
+        img_proc = _run_docker(["image", "ls", "-q", "--filter", f"label={MANAGED_LABEL}"], timeout=10)
+        iids = [line.strip() for line in img_proc.stdout.splitlines() if line.strip()]
+        if iids:
+            img_rm = _run_docker(["rmi", "-f", *iids], timeout=30)
+            if img_rm.returncode == 0:
+                removed_images = iids
+            else:
+                errors.append((img_rm.stdout + img_rm.stderr).strip())
+    except FileNotFoundError:
+        return {
+            "success": False,
+            "removed_containers": removed_containers,
+            "removed_networks": removed_networks,
+            "removed_images": removed_images,
+            "error": "Docker CLI ('docker') not found on PATH",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "success": False,
+            "removed_containers": removed_containers,
+            "removed_networks": removed_networks,
+            "removed_images": removed_images,
+            "error": "Timed out cleaning up Docker resources",
+        }
+
+    return {
+        "success": len(errors) == 0,
+        "removed_containers": removed_containers,
+        "removed_networks": removed_networks,
+        "removed_images": removed_images,
+        "error": "; ".join(errors) if errors else None,
     }
 
 
@@ -385,17 +640,31 @@ def main(argv: list[str] | None = None) -> int:
 
     start_parser = subparsers.add_parser("start", help="Build and start an app in Docker")
     start_parser.add_argument("repo_path", help="Path to the target application repository")
+    start_parser.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Environment variable to pass to the app container (repeatable)",
+    )
 
-    stop_parser = subparsers.add_parser("stop", help="Stop and remove a sandbox container")
-    stop_parser.add_argument("container_id", help="Docker container ID to stop and remove")
+    stop_parser = subparsers.add_parser("stop", help="Stop and remove a sandbox container and its network")
+    stop_parser.add_argument("container_id", help="Docker app container ID to stop and remove")
+
+    subparsers.add_parser("cleanup", help="Remove all Docker resources labelled by VibeGuard")
 
     args = parser.parse_args(argv)
     if args.command == "start":
-        result = start_app(args.repo_path)
+        result = start_app(args.repo_path, env_vars=args.env)
         print(json.dumps(result, indent=2))
         return 0 if result["success"] else 1
 
-    result = stop_app(args.container_id)
+    if args.command == "stop":
+        result = stop_app(args.container_id)
+        print(json.dumps(result, indent=2))
+        return 0 if result["success"] else 1
+
+    result = cleanup_resources()
     print(json.dumps(result, indent=2))
     return 0 if result["success"] else 1
 
