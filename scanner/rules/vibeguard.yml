@@ -1,0 +1,135 @@
+rules:
+  - id: vibeguard.js.sql-injection-template
+    message: SQL query built with template literal interpolation; use parameterized placeholders instead.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      category: SQL Injection
+      cwe: CWE-89
+    patterns:
+      - pattern-regex: (?is)(?:\bSELECT\b[^`\n]{0,160}\bFROM\b|\bINSERT\s+INTO\b|\bUPDATE\s+[A-Za-z0-9_."`]+\s+SET\b|\bDELETE\s+FROM\b)[^`]{0,220}\$\{[^}]+\}
+
+  - id: vibeguard.js.sql-injection-concat
+    message: SQL query appears to be built with string concatenation; use parameterized queries instead.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      category: SQL Injection
+      cwe: CWE-89
+    patterns:
+      - pattern-regex: (?i)["']\s*(?:SELECT\b[^"'\n]*\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[A-Za-z0-9_."]+\s+SET\b|DELETE\s+FROM\b)[^"'\n]*["']\s*\+\s*[A-Za-z_$][\w$.]*
+
+  - id: vibeguard.js.hardcoded-secret
+    message: Possible hardcoded API key, token, or secret found in source code.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      category: Hardcoded Secret
+      cwe: CWE-798
+    patterns:
+      - pattern-regex: (?i)(?:sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)
+
+  - id: vibeguard.js.hardcoded-jwt-secret
+    message: Hardcoded secret string assigned to JWT/auth secret variable; load secrets from environment variables.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      category: Hardcoded Secret
+      cwe: CWE-798
+    patterns:
+      - pattern-regex: (?i)\b(?:jwt_?secret|api_?key|secret_?key|access_?token|private_?key|auth_?secret)\b\s*[:=]\s*["'][A-Za-z0-9_\-./+=!@#$%^&*]{8,}["']
+
+  - id: vibeguard.js.missing-input-validation-orm
+    message: Request body passed directly to database write/query without explicit field picking or schema validation.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      category: Missing Input Validation
+      cwe: CWE-20
+    pattern-either:
+      - pattern: $MODEL.create(req.body)
+      - pattern: $MODEL.insertMany(req.body)
+      - pattern: $MODEL.findByIdAndUpdate($ID, req.body, ...)
+      - pattern: $MODEL.findOneAndUpdate($FILTER, req.body, ...)
+      - pattern: $MODEL.updateOne($FILTER, req.body, ...)
+      - pattern: $MODEL.update($ID, req.body, ...)
+
+  - id: vibeguard.js.unsafe-eval
+    message: Dynamic code execution with eval or new Function detected.
+    severity: ERROR
+    languages: [javascript, typescript]
+    metadata:
+      category: Unsafe Code Pattern
+      cwe: CWE-95
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+
+  - id: vibeguard.js.dangerously-set-inner-html
+    message: dangerouslySetInnerHTML used; verify content is sanitized to prevent XSS.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      category: Cross-Site Scripting (XSS)
+      cwe: CWE-79
+    pattern-regex: dangerouslySetInnerHTML\s*=
+
+  - id: vibeguard.js.weak-jwt-verify-options
+    message: jwt.decode used without verifying signature; use jwt.verify for authentication.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      category: Broken Authentication
+      cwe: CWE-347
+    pattern: jwt.decode(...)
+
+  - id: vibeguard.py.hardcoded-secret
+    message: Possible hardcoded API key, token, or secret found in Python source code.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      category: Hardcoded Secret
+      cwe: CWE-798
+    patterns:
+      - pattern-regex: (?i)(?:sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)
+
+  - id: vibeguard.py.sql-injection-fstring
+    message: SQL query built with Python f-string or format string; use parameterized queries instead.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      category: SQL Injection
+      cwe: CWE-89
+    patterns:
+      - pattern-regex: (?i)\.execute\(\s*(?:f["']|["'][^"']*(?:SELECT|INSERT|UPDATE|DELETE)[^"']*["']\s*(?:%|\.format\())
+
+  - id: vibeguard.py.hardcoded-jwt-secret
+    message: Hardcoded secret string assigned to secret/key variable in Python; load from environment variables.
+    severity: WARNING
+    languages: [python]
+    metadata:
+      category: Hardcoded Secret
+      cwe: CWE-798
+    patterns:
+      - pattern-regex: (?i)\b(?:jwt_?secret|secret_?key|api_?key|auth_?secret)\b\s*=\s*["'][A-Za-z0-9_\-./+=!@#$%^&*]{8,}["']
+
+  - id: vibeguard.js.express-route-no-auth
+    message: Express API route appears to be defined without authentication middleware.
+    severity: WARNING
+    languages: [javascript, typescript]
+    metadata:
+      category: Missing Authentication
+      cwe: CWE-306
+    pattern-either:
+      - pattern: |
+          $APP.get($PATH, ($REQ, $RES) => { ... })
+      - pattern: |
+          $APP.post($PATH, ($REQ, $RES) => { ... })
+      - pattern: |
+          $APP.put($PATH, ($REQ, $RES) => { ... })
+      - pattern: |
+          $APP.patch($PATH, ($REQ, $RES) => { ... })
+      - pattern: |
+          $APP.delete($PATH, ($REQ, $RES) => { ... })
+    pattern-not-inside: |
+      $APP.use($PREFIX, $AUTH, ...)
