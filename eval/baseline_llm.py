@@ -104,8 +104,12 @@ def normalize_baseline_findings(raw_findings: list[dict[str, Any]]) -> list[dict
 
 
 def load_saved_baseline(path: Path) -> list[dict[str, Any]]:
-    """Load previously saved plain LLM code-review findings JSON."""
-    data = json.loads(path.read_text(encoding="utf-8"))
+    """Load previously saved plain LLM code-review findings JSON (handles markdown fences)."""
+    raw = path.read_text(encoding="utf-8")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        data = _extract_json_object(raw)
     if isinstance(data, list):
         return normalize_baseline_findings(data)
     if isinstance(data, dict) and isinstance(data.get("findings"), list):

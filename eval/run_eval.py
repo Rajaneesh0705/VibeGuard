@@ -22,6 +22,10 @@ def _fmt_pct(val: float | None) -> str:
     return f"{val * 100:.1f}%"
 
 
+def _is_valid_rate(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
 def _load_req_pass_rates(path: Path | None) -> dict[str, float]:
     """Load optional Stream C requirement pass rates keyed by app_id."""
     if path is None or not path.is_file():
@@ -33,9 +37,9 @@ def _load_req_pass_rates(path: Path | None) -> dict[str, float]:
     rates: dict[str, float] = {}
     if isinstance(data, dict):
         for app_id, val in data.items():
-            if isinstance(val, (int, float)):
+            if _is_valid_rate(val):
                 rates[str(app_id)] = float(val)
-            elif isinstance(val, dict) and isinstance(val.get("pass_rate"), (int, float)):
+            elif isinstance(val, dict) and _is_valid_rate(val.get("pass_rate")):
                 rates[str(app_id)] = float(val["pass_rate"])
     return rates
 
@@ -167,6 +171,38 @@ def run_evaluation(
         app_out = scans_dir / app_id
         app_out.mkdir(parents=True, exist_ok=True)
 
+        if not app_path.is_dir():
+            score = score_planted_bugs([], planted_bugs, ignore_dep_findings_for_fp=True)
+            per_app_vg.append(
+                {
+                    "app_id": app_id,
+                    "path": str(entry["path"]),
+                    "prompt_id": entry.get("prompt_id"),
+                    "tool": entry.get("tool"),
+                    "boot_status": "missing",
+                    "requirement_pass_rate": req_rates.get(app_id),
+                    "static_findings": 0,
+                    "runtime_findings": 0,
+                    "dep_findings": 0,
+                    "confirmed_findings": 0,
+                    "findings": [],
+                    "planted_bug_score": score,
+                    "error": f"App directory not found: {app_path}",
+                }
+            )
+            if use_baseline:
+                llm_score = score_planted_bugs([], planted_bugs, ignore_dep_findings_for_fp=True)
+                per_app_baseline.append(
+                    {
+                        "app_id": app_id,
+                        "llm_status": "skipped",
+                        "llm_error": f"App directory not found: {app_path}",
+                        "findings": [],
+                        "planted_bug_score": llm_score,
+                    }
+                )
+            continue
+
         static_rep = run_static_scan(app_path, out_dir=app_out, offline=offline)
         static_all = list(static_rep.get("findings") or [])
         dep_findings = [f for f in static_all if (f.get("evidence") or {}).get("source") == "deps"]
@@ -206,8 +242,12 @@ def run_evaluation(
             if baseline_dir is not None:
                 saved_file = baseline_dir / f"{app_id}.json"
                 if saved_file.is_file():
-                    llm_findings = load_saved_baseline(saved_file)
-                    llm_status = "loaded"
+                    try:
+                        llm_findings = load_saved_baseline(saved_file)
+                        llm_status = "loaded"
+                    except (OSError, ValueError, json.JSONDecodeError) as exc:
+                        llm_status = "failed"
+                        llm_error = str(exc)
             elif run_llm:
                 llm_res = run_llm_baseline(app_path)
                 llm_status = str(llm_res["status"])

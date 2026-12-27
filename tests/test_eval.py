@@ -9,7 +9,7 @@ from pathlib import Path
 
 from eval.baseline_llm import _extract_json_object, normalize_baseline_findings
 from eval.metrics import aggregate_metrics, score_planted_bugs
-from eval.run_eval import render_markdown_report, run_evaluation
+from eval.run_eval import run_evaluation
 
 
 class TestMetrics(unittest.TestCase):
@@ -129,6 +129,39 @@ class TestBaselineAndRunner(unittest.TestCase):
             self.assertEqual(summary["baseline_llm"]["planted_bugs"]["found"], 1)
             self.assertTrue((out / "RESULTS.md").is_file())
             self.assertIn("Plain LLM Baseline", (out / "RESULTS.md").read_text(encoding="utf-8"))
+
+    def test_handles_missing_app_bad_baseline_and_bool_rates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gt = root / "gt.json"
+            gt.write_text(
+                json.dumps({
+                    "apps": [
+                        {"app_id": "ghost", "path": str(root / "no_such_app"), "tool": "test", "planted_bugs": []},
+                        {"app_id": "vuln-app", "path": "samples/vuln-app", "tool": "test", "planted_bugs": []},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            bl = root / "bl"
+            bl.mkdir()
+            (bl / "vuln-app.json").write_text("{corrupt json", encoding="utf-8")
+            req = root / "reqs.json"
+            req.write_text(json.dumps({"vuln-app": True, "ghost": 0.5}), encoding="utf-8")
+
+            summary = run_evaluation(
+                ground_truth_path=gt,
+                out_dir=root / "out",
+                offline=True,
+                baseline_dir=bl,
+                requirements_file=req,
+            )
+            self.assertEqual(summary["vibeguard"]["requirement_pass_rate"], 0.5)
+            raw = json.loads((root / "out" / "raw_results.json").read_text(encoding="utf-8"))
+            ghost_entry = next(a for a in raw["per_app_vibeguard"] if a["app_id"] == "ghost")
+            self.assertEqual(ghost_entry["boot_status"], "missing")
+            vuln_bl = next(a for a in raw["per_app_baseline"] if a["app_id"] == "vuln-app")
+            self.assertEqual(vuln_bl["llm_status"], "failed")
 
 
 if __name__ == "__main__":
