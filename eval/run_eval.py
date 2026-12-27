@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,7 +24,10 @@ def _fmt_pct(val: float | None) -> str:
 
 
 def _is_valid_rate(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return False
+    fval = float(val)
+    return math.isfinite(fval) and 0.0 <= fval <= 1.0
 
 
 def _load_req_pass_rates(path: Path | None) -> dict[str, float]:

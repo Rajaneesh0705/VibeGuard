@@ -83,13 +83,15 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
 
 def normalize_baseline_findings(raw_findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Normalize plain LLM review findings to VibeGuard's schema (always 'suspected')."""
+    if not isinstance(raw_findings, list):
+        return []
     out: list[dict[str, Any]] = []
-    for idx, item in enumerate(raw_findings, start=1):
+    for item in raw_findings:
         if not isinstance(item, dict):
             continue
         out.append(
             {
-                "id": f"LLM-{idx:03d}",
+                "id": f"LLM-{len(out) + 1:03d}",
                 "category": str(item.get("category") or "General Security Issue"),
                 "severity": normalize_severity(item.get("severity")),
                 "status": "suspected",

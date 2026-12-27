@@ -163,6 +163,30 @@ class TestBaselineAndRunner(unittest.TestCase):
             vuln_bl = next(a for a in raw["per_app_baseline"] if a["app_id"] == "vuln-app")
             self.assertEqual(vuln_bl["llm_status"], "failed")
 
+    def test_fenced_baseline_sequential_ids_and_rate_bounds(self) -> None:
+        from eval.baseline_llm import load_saved_baseline
+        from eval.run_eval import _is_valid_rate
+
+        self.assertTrue(_is_valid_rate(0.0))
+        self.assertTrue(_is_valid_rate(1.0))
+        self.assertTrue(_is_valid_rate(0.75))
+        self.assertFalse(_is_valid_rate(True))
+        self.assertFalse(_is_valid_rate(-0.1))
+        self.assertFalse(_is_valid_rate(1.5))
+        self.assertFalse(_is_valid_rate(float("nan")))
+        self.assertFalse(_is_valid_rate(float("inf")))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "fenced.json"
+            p.write_text(
+                '```json\n{"findings": ["bad", null, {"title": "Valid Bug", "severity": "high"}]}\n```',
+                encoding="utf-8",
+            )
+            loaded = load_saved_baseline(p)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["id"], "LLM-001")
+            self.assertEqual(loaded[0]["title"], "Valid Bug")
+
 
 if __name__ == "__main__":
     unittest.main()
