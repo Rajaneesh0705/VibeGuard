@@ -1,1 +1,0 @@
-"""VibeGuard sandbox package."""
