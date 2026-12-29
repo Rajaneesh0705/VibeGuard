@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -216,6 +217,17 @@ def _filter_semgrep_finding(
     )
 
 
+def _find_binary(name: str) -> str | None:
+    """Locate a CLI binary on PATH or alongside the active Python executable."""
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = Path(sys.executable).parent / name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
 def run_semgrep(
     repo_path: Path,
     *,
@@ -223,7 +235,7 @@ def run_semgrep(
     use_registry_rules: bool = False,
 ) -> tuple[list[dict[str, Any]], str, list[str]]:
     """Run Semgrep CLI and return (findings, status, errors)."""
-    semgrep_bin = shutil.which("semgrep")
+    semgrep_bin = _find_binary("semgrep")
     if not semgrep_bin:
         return [], "unavailable", ["semgrep binary not found on PATH"]
 
@@ -281,7 +293,7 @@ def run_bandit(repo_path: Path) -> tuple[list[dict[str, Any]], str, list[str]]:
     if not py_files:
         return [], "skipped", []
 
-    bandit_bin = shutil.which("bandit")
+    bandit_bin = _find_binary("bandit")
     if not bandit_bin:
         return [], "unavailable", ["bandit binary not found on PATH"]
 
