@@ -205,9 +205,12 @@ export default function App() {
     setTimeout(() => setCopiedId(null), 1500);
   }
 
-  const verdict = reportData?.verdict || 'INCOMPLETE';
+  const beforeVerdict = reportData?.verdict || 'INCOMPLETE';
+  const verdict = retestResult?.verdict || beforeVerdict;
+  const reasons = retestResult?.reasons || reportData?.reasons || [];
+  const findings = retestResult?.findings || reportData?.report?.findings || [];
   const verdictClass = verdict.replace(/\s+/g, '_');
-  const grouped = groupByCategory(reportData?.report?.findings);
+  const grouped = groupByCategory(findings);
 
   return (
     <div className="container">
@@ -273,8 +276,14 @@ export default function App() {
         <div>
           <div className={`banner ${verdictClass}`}>
             <h2>Verdict: {verdict}</h2>
+            {retestResult?.verdict && (
+              <p>
+                <strong>Before:</strong> {beforeVerdict} &rarr; <strong>After:</strong>{' '}
+                {retestResult.verdict}
+              </p>
+            )}
             <ul>
-              {(reportData.reasons || []).map((r, i) => (
+              {reasons.map((r, i) => (
                 <li key={i}>{formatReason(r)}</li>
               ))}
             </ul>

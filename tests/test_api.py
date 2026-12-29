@@ -161,6 +161,80 @@ class TestVibeGuardAPI(unittest.TestCase):
             data = resp.json()
             self.assertIn("requirements", data)
             self.assertIn("security", data)
+            self.assertEqual(data["verdict"], "READY")
+            self.assertEqual(data["findings"], [])
+
+    def test_retest_computes_verdict_for_fixed_and_regressed_directions(self) -> None:
+        from verifier.retest import build_run_snapshot
+
+        finding = {
+            "id": "VG-001",
+            "category": "Broken Object Level Authorization (BOLA / IDOR)",
+            "severity": "high",
+            "status": "confirmed",
+            "title": "Cross-user read allowed on GET /api/notes/:id",
+            "location": "GET /api/notes/:id",
+        }
+
+        # 1. Fixed: NOT READY -> READY
+        job_fixed = "job_fixed"
+        dir_fixed = api_main.JOBS_ROOT / job_fixed
+        (dir_fixed / "repo").mkdir(parents=True)
+        (dir_fixed / "runs").mkdir(parents=True)
+        (dir_fixed / "status.json").write_text(json.dumps({"job_id": job_fixed, "status": "completed"}), encoding="utf-8")
+        (dir_fixed / "requirements.json").write_text(json.dumps({"requirements": []}), encoding="utf-8")
+        snap_before_bad = build_run_snapshot(
+            label="before",
+            repo_path=str(dir_fixed / "repo"),
+            requirement_results={"pass_rate": 1.0, "counts": {"passed": 0, "failed": 0}, "traceability": [], "findings": []},
+            security_report={"findings": [finding]},
+            static_report={"findings": []},
+        )
+        (dir_fixed / "runs" / "before_1.json").write_text(json.dumps(snap_before_bad), encoding="utf-8")
+        handoff_fixed = dir_fixed / "handoff.json"
+        handoff_fixed.write_text(json.dumps({"app_url": "http://127.0.0.1:9999", "users": []}), encoding="utf-8")
+
+        with (
+            patch("api.main.subprocess.run"),
+            patch("sandbox.scan.scan", return_value={"status": "completed", "findings": [], "handoff_path": str(handoff_fixed)}),
+            patch("verifier.retest.run_requirements", return_value={"pass_rate": 1.0, "counts": {"passed": 0, "failed": 0}, "traceability": [], "findings": []}),
+        ):
+            res = self.client.post(f"/jobs/{job_fixed}/retest")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()["verdict"], "READY")
+            self.assertEqual(res.json()["findings"], [])
+
+        # 2. Regressed: READY -> NOT READY
+        job_reg = "job_regressed"
+        dir_reg = api_main.JOBS_ROOT / job_reg
+        (dir_reg / "repo").mkdir(parents=True)
+        (dir_reg / "runs").mkdir(parents=True)
+        (dir_reg / "status.json").write_text(json.dumps({"job_id": job_reg, "status": "completed"}), encoding="utf-8")
+        (dir_reg / "requirements.json").write_text(json.dumps({"requirements": []}), encoding="utf-8")
+        snap_before_clean = build_run_snapshot(
+            label="before",
+            repo_path=str(dir_reg / "repo"),
+            requirement_results={"pass_rate": 1.0, "counts": {"passed": 0, "failed": 0}, "traceability": [], "findings": []},
+            security_report={"findings": []},
+            static_report={"findings": []},
+        )
+        (dir_reg / "runs" / "before_1.json").write_text(json.dumps(snap_before_clean), encoding="utf-8")
+        handoff_reg = dir_reg / "handoff.json"
+        handoff_reg.write_text(json.dumps({"app_url": "http://127.0.0.1:9999", "users": []}), encoding="utf-8")
+
+        (dir_reg / "retest" / "retest_sandbox").mkdir(parents=True)
+        (dir_reg / "retest" / "retest_sandbox" / "findings.json").write_text(
+            json.dumps({"status": "completed", "findings": [finding]}), encoding="utf-8"
+        )
+        with (
+            patch("api.main.subprocess.run"),
+            patch("sandbox.scan.scan", return_value={"status": "completed", "findings": [finding], "handoff_path": str(handoff_reg)}),
+            patch("verifier.retest.run_requirements", return_value={"pass_rate": 1.0, "counts": {"passed": 0, "failed": 0}, "traceability": [], "findings": []}),
+        ):
+            res = self.client.post(f"/jobs/{job_reg}/retest")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()["verdict"], "NOT READY")
+            self.assertEqual(len(res.json()["findings"]), 1)
 
 
 if __name__ == "__main__":

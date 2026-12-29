@@ -14,7 +14,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from platform_core.pipeline import run_job
+from platform_core.pipeline import _merge_findings, run_job
+from platform_core.verdict import compute_verdict
 from verifier.retest import run_retest
 
 GITHUB_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?$")
@@ -195,14 +196,50 @@ def retest_job(job_id: str, req: RetestRequest | None = None) -> dict[str, Any]:
             if static_file.is_file()
             else None
         )
-        return run_retest(
+        retest_out = job_dir / "retest"
+        comparison = run_retest(
             before_snapshot,
             requirements_doc,
             repo_path=repo_dir,
             with_sandbox=True,
             static_report=static_report,
-            out_dir=job_dir / "retest",
+            out_dir=retest_out,
         )
+        sandbox_file = retest_out / "retest_sandbox" / "findings.json"
+        req_res_file = retest_out / "retest_requirements" / "requirement_results.json"
+        after_sec = (
+            json.loads(sandbox_file.read_text(encoding="utf-8"))
+            if sandbox_file.is_file()
+            else {}
+        )
+        after_reqs = (
+            json.loads(req_res_file.read_text(encoding="utf-8"))
+            if req_res_file.is_file()
+            else {}
+        )
+        after_static = static_report or {}
+        if not after_sec and not after_reqs:
+            after_path = comparison.get("after_run_path")
+            if after_path and Path(after_path).is_file():
+                after_snap = json.loads(Path(after_path).read_text(encoding="utf-8"))
+                after_sec = after_snap.get("security") or {}
+                after_reqs = after_snap.get("requirements") or {}
+        after_findings = _merge_findings(after_static, after_sec, after_reqs)
+        after_stages = {
+            "static": "failed" if after_static.get("status") == "failed" else "passed",
+            "sandbox": "failed" if after_sec.get("status") == "failed" else "passed",
+            "verifier": "passed",
+        }
+        after_verdict, after_reasons = compute_verdict(
+            after_findings,
+            after_stages,
+            sandbox_report=after_sec,
+            verifier_report=after_reqs,
+        )
+        comparison["verdict"] = after_verdict
+        comparison["reasons"] = after_reasons
+        comparison["findings"] = after_findings
+        return comparison
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Retest failed: {exc}") from exc
 
