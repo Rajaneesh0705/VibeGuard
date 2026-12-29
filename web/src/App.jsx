@@ -28,24 +28,59 @@ function groupByCategory(findings) {
   return Object.entries(groups).sort(([a], [b]) => categoryRank(a) - categoryRank(b));
 }
 
+function parseVersion(v) {
+  return String(v || '')
+    .replace(/^v/i, '')
+    .split(/[.+-]/)
+    .map((p) => {
+      const n = parseInt(p, 10);
+      return Number.isNaN(n) ? 0 : n;
+    });
+}
+
+function compareVersions(a, b) {
+  const pa = parseVersion(a);
+  const pb = parseVersion(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da - db;
+  }
+  return 0;
+}
+
 function groupDependencies(items) {
   const groups = {};
   for (const f of items) {
     const loc = f.location || f.title || 'unknown';
     const key = loc.split(' ')[0];
     if (!groups[key]) {
-      groups[key] = { key, items: [], fixPrompts: [], fixedVersions: [] };
+      groups[key] = { key, items: [], fixPrompts: [], fixedVersions: [], hasUnfixed: false };
     }
     groups[key].items.push(f);
     if (f.fix_prompt && !groups[key].fixPrompts.includes(f.fix_prompt)) {
       groups[key].fixPrompts.push(f.fix_prompt);
     }
     const fv = f.evidence?.fixed_version || f.evidence?.fix_version;
-    if (fv && !groups[key].fixedVersions.includes(fv)) {
-      groups[key].fixedVersions.push(fv);
+    if (fv) {
+      if (!groups[key].fixedVersions.includes(fv)) {
+        groups[key].fixedVersions.push(fv);
+      }
+    } else {
+      groups[key].hasUnfixed = true;
     }
   }
-  return Object.values(groups);
+  return Object.values(groups).map((g) => {
+    const sorted = [...g.fixedVersions].sort(compareVersions);
+    const highestFix = sorted.length > 0 ? sorted[sorted.length - 1] : null;
+    const atIdx = g.key.lastIndexOf('@');
+    const currentVer = atIdx > 0 ? g.key.slice(atIdx + 1) : null;
+    const isMajorUpgrade =
+      Boolean(highestFix && currentVer) &&
+      parseVersion(highestFix)[0] > parseVersion(currentVer)[0];
+    return { ...g, highestFix, isMajorUpgrade };
+  });
 }
 
 function formatReason(reason) {
@@ -295,8 +330,25 @@ export default function App() {
                   <h3>{category}</h3>
                   {isDep
                     ? groupDependencies(items).map((pkg) => {
-                        const fixAll = pkg.fixedVersions[pkg.fixedVersions.length - 1];
-                        const combinedPrompt = pkg.fixPrompts.join('\n\n');
+                        const fixAll = pkg.highestFix;
+                        const notes = [];
+                        if (pkg.isMajorUpgrade) notes.push('major upgrade');
+                        if (pkg.hasUnfixed) notes.push('some advisories have no known fix');
+                        const noteSuffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+                        const combinedPromptParts = [];
+                        if (fixAll) {
+                          combinedPromptParts.push(
+                            `Upgrade ${pkg.key} to ${fixAll}${noteSuffix} to address all known advisories.`
+                          );
+                        } else if (pkg.hasUnfixed) {
+                          combinedPromptParts.push(
+                            `No known fix version is available for ${pkg.key} advisories.`
+                          );
+                        }
+                        if (pkg.fixPrompts.length > 0) {
+                          combinedPromptParts.push(pkg.fixPrompts.join('\n\n'));
+                        }
+                        const combinedPrompt = combinedPromptParts.join('\n\n');
                         return (
                           <details
                             key={pkg.key}
@@ -305,7 +357,7 @@ export default function App() {
                             <summary>
                               <span className="tag suspected">Known advisory (not reproduced)</span>
                               <strong>{pkg.key}</strong> — {pkg.items.length} advisory(ies)
-                              {fixAll ? ` (fix: ${fixAll})` : ''}
+                              {fixAll ? ` — fix: ${fixAll}${noteSuffix}` : pkg.hasUnfixed ? ' — no known fix' : ''}
                             </summary>
                             {combinedPrompt && (
                               <div style={{ marginTop: 8 }}>
