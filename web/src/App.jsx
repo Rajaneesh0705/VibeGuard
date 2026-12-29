@@ -2,6 +2,22 @@ import React, { useEffect, useState } from 'react';
 
 const STAGES = ['clone', 'static', 'sandbox', 'verifier', 'cleanup', 'done'];
 
+function categoryRank(cat) {
+  const c = (cat || '').toLowerCase();
+  if (c.includes('cross-user') || c.includes('bola') || c.includes('idor')) return 0;
+  if (c.includes('auth')) return 1;
+  if (c.includes('secret')) return 2;
+  if (c.includes('injection') || c.includes('xss') || c.includes('eval')) return 3;
+  if (c.includes('requirement')) return 4;
+  if (c.includes('input')) return 5;
+  if (c.includes('dependenc') || c.includes('typosquat') || c.includes('cve') || c.includes('advisory')) return 7;
+  return 6;
+}
+
+function isDependencyCategory(cat) {
+  return categoryRank(cat) === 7;
+}
+
 function groupByCategory(findings) {
   const groups = {};
   for (const f of findings || []) {
@@ -9,7 +25,54 @@ function groupByCategory(findings) {
     if (!groups[cat]) groups[cat] = [];
     groups[cat].push(f);
   }
-  return groups;
+  return Object.entries(groups).sort(([a], [b]) => categoryRank(a) - categoryRank(b));
+}
+
+function groupDependencies(items) {
+  const groups = {};
+  for (const f of items) {
+    const loc = f.location || f.title || 'unknown';
+    const key = loc.split(' ')[0];
+    if (!groups[key]) {
+      groups[key] = { key, items: [], fixPrompts: [], fixedVersions: [] };
+    }
+    groups[key].items.push(f);
+    if (f.fix_prompt && !groups[key].fixPrompts.includes(f.fix_prompt)) {
+      groups[key].fixPrompts.push(f.fix_prompt);
+    }
+    const fv = f.evidence?.fixed_version || f.evidence?.fix_version;
+    if (fv && !groups[key].fixedVersions.includes(fv)) {
+      groups[key].fixedVersions.push(fv);
+    }
+  }
+  return Object.values(groups);
+}
+
+function formatReason(reason) {
+  const m = reason.match(/^(.*)\s+\(([^)]+)\)$/);
+  if (m && m[1].includes(m[2])) {
+    return m[1];
+  }
+  return reason;
+}
+
+const SECRET_KEYS = new Set(['authorization', 'token', 'password', 'secret', 'api_key', 'apikey', 'cookie']);
+
+function maskTokens(value) {
+  if (typeof value === 'string') {
+    return value.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer ***');
+  }
+  if (Array.isArray(value)) {
+    return value.map(maskTokens);
+  }
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = SECRET_KEYS.has(k.toLowerCase()) ? '***' : maskTokens(v);
+    }
+    return out;
+  }
+  return value;
 }
 
 export default function App() {
@@ -177,9 +240,24 @@ export default function App() {
             <h2>Verdict: {verdict}</h2>
             <ul>
               {(reportData.reasons || []).map((r, i) => (
-                <li key={i}>{r}</li>
+                <li key={i}>{formatReason(r)}</li>
               ))}
             </ul>
+          </div>
+
+          <div className="card">
+            <h3>Summary by Category</h3>
+            {grouped.length === 0 ? (
+              <p>0 findings</p>
+            ) : (
+              <div>
+                {grouped.map(([category, items]) => (
+                  <span key={category} className="tag pending">
+                    {category}: {items.length}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="card">
@@ -207,57 +285,102 @@ export default function App() {
             </div>
           )}
 
-          {Object.keys(grouped).length === 0 ? (
+          {grouped.length === 0 ? (
             <div className="card">No findings reported.</div>
           ) : (
-            Object.entries(grouped).map(([category, items]) => (
-              <div className="card" key={category}>
-                <h3>{category}</h3>
-                {items.map((f, idx) => {
-                  const key = f.id || `${category}-${idx}`;
-                  const screenshot = f.evidence?.screenshot;
-                  return (
-                    <div key={key} style={{ borderTop: '1px solid #e2e8f0', paddingTop: 12, marginTop: 12 }}>
-                      <div>
-                        <span className={`tag ${f.status}`}>{f.status}</span>
-                        <strong>{f.title}</strong>
-                      </div>
-                      <p>{f.description}</p>
-                      {f.location && (
-                        <p>
-                          Location: <code>{f.location}</code>
-                        </p>
-                      )}
-                      {f.evidence && (
-                        <details>
-                          <summary>Evidence</summary>
-                          <pre>{JSON.stringify(f.evidence, null, 2)}</pre>
-                          {screenshot && (
-                            <img
-                              className="screenshot"
-                              src={`/api/jobs/${jobId}/files/${screenshot}`}
-                              alt="Evidence screenshot"
-                            />
-                          )}
-                        </details>
-                      )}
-                      {f.fix_prompt && (
-                        <div style={{ marginTop: 8 }}>
-                          <button
-                            className="secondary"
-                            type="button"
-                            onClick={() => handleCopy(key, f.fix_prompt)}
+            grouped.map(([category, items]) => {
+              const isDep = isDependencyCategory(category);
+              return (
+                <div className="card" key={category}>
+                  <h3>{category}</h3>
+                  {isDep
+                    ? groupDependencies(items).map((pkg) => {
+                        const fixAll = pkg.fixedVersions[pkg.fixedVersions.length - 1];
+                        const combinedPrompt = pkg.fixPrompts.join('\n\n');
+                        return (
+                          <details
+                            key={pkg.key}
+                            style={{ borderTop: '1px solid #e2e8f0', paddingTop: 12, marginTop: 12 }}
                           >
-                            {copiedId === key ? 'Copied!' : 'Copy Fix Prompt'}
-                          </button>
-                          <pre>{f.fix_prompt}</pre>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            ))
+                            <summary>
+                              <span className="tag suspected">Known advisory (not reproduced)</span>
+                              <strong>{pkg.key}</strong> — {pkg.items.length} advisory(ies)
+                              {fixAll ? ` (fix: ${fixAll})` : ''}
+                            </summary>
+                            {combinedPrompt && (
+                              <div style={{ marginTop: 8 }}>
+                                <button
+                                  className="secondary"
+                                  type="button"
+                                  onClick={() => handleCopy(pkg.key, combinedPrompt)}
+                                >
+                                  {copiedId === pkg.key ? 'Copied!' : 'Copy Combined Fix Prompt'}
+                                </button>
+                                <pre>{combinedPrompt}</pre>
+                              </div>
+                            )}
+                            {pkg.items.map((f, idx) => (
+                              <div key={f.id || idx} style={{ marginTop: 8 }}>
+                                <strong>{f.title}</strong>
+                                <p>{f.description}</p>
+                              </div>
+                            ))}
+                          </details>
+                        );
+                      })
+                    : items.map((f, idx) => {
+                        const key = f.id || `${category}-${idx}`;
+                        const screenshot = f.evidence?.screenshot;
+                        const statusLabel =
+                          isDep && f.status === 'confirmed'
+                            ? 'Known advisory (not reproduced)'
+                            : f.status;
+                        return (
+                          <div
+                            key={key}
+                            style={{ borderTop: '1px solid #e2e8f0', paddingTop: 12, marginTop: 12 }}
+                          >
+                            <div>
+                              <span className={`tag ${f.status}`}>{statusLabel}</span>
+                              <strong>{f.title}</strong>
+                            </div>
+                            <p>{f.description}</p>
+                            {f.location && (
+                              <p>
+                                Location: <code>{f.location}</code>
+                              </p>
+                            )}
+                            {f.evidence && (
+                              <details>
+                                <summary>Evidence</summary>
+                                <pre>{JSON.stringify(maskTokens(f.evidence), null, 2)}</pre>
+                                {screenshot && (
+                                  <img
+                                    className="screenshot"
+                                    src={`/api/jobs/${jobId}/files/${screenshot}`}
+                                    alt="Evidence screenshot"
+                                  />
+                                )}
+                              </details>
+                            )}
+                            {f.fix_prompt && (
+                              <div style={{ marginTop: 8 }}>
+                                <button
+                                  className="secondary"
+                                  type="button"
+                                  onClick={() => handleCopy(key, f.fix_prompt)}
+                                >
+                                  {copiedId === key ? 'Copied!' : 'Copy Fix Prompt'}
+                                </button>
+                                <pre>{f.fix_prompt}</pre>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                </div>
+              );
+            })
           )}
         </div>
       )}
