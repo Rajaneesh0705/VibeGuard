@@ -119,6 +119,49 @@ class TestVibeGuardAPI(unittest.TestCase):
             self.assertEqual(resp.json(), fake_comparison)
             mock_retest.assert_called_once()
 
+    def test_retest_endpoint_with_real_run_retest(self) -> None:
+        job_id = "job_real_retest"
+        job_dir = api_main.JOBS_ROOT / job_id
+        (job_dir / "repo").mkdir(parents=True)
+        (job_dir / "runs").mkdir(parents=True)
+        (job_dir / "status.json").write_text(json.dumps({"job_id": job_id, "status": "completed"}), encoding="utf-8")
+        (job_dir / "requirements.json").write_text(json.dumps({"requirements": []}), encoding="utf-8")
+        from verifier.retest import build_run_snapshot
+
+        snap = build_run_snapshot(
+            label="before",
+            repo_path=str(job_dir / "repo"),
+            requirement_results={"pass_rate": 1.0, "counts": {"passed": 0, "failed": 0}, "traceability": [], "findings": []},
+            security_report={"findings": []},
+            static_report={"findings": []},
+        )
+        (job_dir / "runs" / "before_1.json").write_text(json.dumps(snap), encoding="utf-8")
+        handoff_file = job_dir / "handoff.json"
+        handoff_file.write_text(json.dumps({"app_url": "http://127.0.0.1:9999", "users": []}), encoding="utf-8")
+
+        fake_sandbox = {
+            "status": "completed",
+            "stage_statuses": {"boot": "passed"},
+            "findings": [],
+            "handoff_path": str(handoff_file),
+        }
+        fake_req_results = {
+            "pass_rate": 1.0,
+            "counts": {"passed": 0, "failed": 0, "could_not_test": 0},
+            "traceability": [],
+            "findings": [],
+        }
+        with (
+            patch("api.main.subprocess.run"),
+            patch("sandbox.scan.scan", return_value=fake_sandbox),
+            patch("verifier.retest.run_requirements", return_value=fake_req_results),
+        ):
+            resp = self.client.post(f"/jobs/{job_id}/retest")
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertIn("requirements", data)
+            self.assertIn("security", data)
+
 
 if __name__ == "__main__":
     unittest.main()

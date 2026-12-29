@@ -187,11 +187,20 @@ def retest_job(job_id: str, req: RetestRequest | None = None) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Job repository not found")
 
     try:
+        before_snapshot = json.loads(before_files[-1].read_text(encoding="utf-8"))
+        requirements_doc = json.loads(reqs_file.read_text(encoding="utf-8"))
+        static_file = job_dir / "static_findings.json"
+        static_report = (
+            json.loads(static_file.read_text(encoding="utf-8"))
+            if static_file.is_file()
+            else None
+        )
         return run_retest(
-            before_files[-1],
-            reqs_file,
+            before_snapshot,
+            requirements_doc,
             repo_path=repo_dir,
             with_sandbox=True,
+            static_report=static_report,
             out_dir=job_dir / "retest",
         )
     except Exception as exc:
