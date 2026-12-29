@@ -125,6 +125,30 @@ class TestVerdictRules(unittest.TestCase):
         self.assertEqual(verdict, "INCOMPLETE")
         self.assertTrue(any("could not be tested" in r.lower() for r in reasons))
 
+    def test_missing_or_failed_semgrep_or_bandit_gives_incomplete(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from platform_core.pipeline import run_job
+
+        for tool in ("semgrep", "bandit"):
+            for bad_status in ("unavailable", "failed"):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo = Path(tmp) / "repo"
+                    repo.mkdir()
+                    out = Path(tmp) / "out"
+                    tool_statuses = {"deps": "passed", "semgrep": "passed", "bandit": "passed", "custom_rules": "passed"}
+                    tool_statuses[tool] = bad_status
+                    with (
+                        patch("platform_core.pipeline.static_scan", return_value={"status": "completed", "stage_statuses": tool_statuses, "findings": [], "errors": [f"{tool} {bad_status}"]}),
+                        patch("platform_core.pipeline.sandbox_scan", return_value={"status": "completed", "stage_statuses": {"boot": "passed"}, "findings": []}),
+                        patch("platform_core.pipeline.verifier_verify", return_value={"status": "completed", "counts": {"passed": 1, "failed": 0, "could_not_test": 0}, "findings": []}),
+                    ):
+                        report = run_job(repo, "prompt", out_dir=out)
+                    self.assertEqual(report["stage_statuses"]["static"], "failed")
+                    self.assertEqual(report["verdict"], "INCOMPLETE")
+                    self.assertNotEqual(report["verdict"], "READY")
+
 
 if __name__ == "__main__":
     unittest.main()
