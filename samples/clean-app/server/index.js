@@ -76,9 +76,16 @@ app.post('/api/notes', requireAuth, (req, res) => {
 });
 
 app.get('/api/notes', requireAuth, (req, res) => {
-  const notes = db
-    .prepare('SELECT id, user_id, title, content, created_at, updated_at FROM notes WHERE user_id = ? ORDER BY id DESC')
-    .all(req.user.id);
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const notes = q
+    ? db
+        .prepare(
+          'SELECT id, user_id, title, content, created_at, updated_at FROM notes WHERE user_id = ? AND title LIKE ? ORDER BY id DESC'
+        )
+        .all(req.user.id, `%${q}%`)
+    : db
+        .prepare('SELECT id, user_id, title, content, created_at, updated_at FROM notes WHERE user_id = ? ORDER BY id DESC')
+        .all(req.user.id);
   res.json(notes);
 });
 

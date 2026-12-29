@@ -395,10 +395,11 @@ def run_inputs_on_handoff(
         for qparam in query_params:
             base_url = get_target_url()
             control_resp = http_request(method, f"{base_url}?{qparam}=vg_ctrl", headers=headers)
+            whitespace_val = urllib.parse.quote("   \t\n", safe="")
             query_cases: list[tuple[str, str]] = [
                 ("missing", ""),
                 ("empty", f"{qparam}="),
-                ("whitespace_only", f"{qparam}={urllib.parse.quote('   \t\n', safe='')}"),
+                ("whitespace_only", f"{qparam}={whitespace_val}"),
                 ("null", f"{qparam}=null"),
                 ("wrong_type", f"{qparam}[]=1&{qparam}[]=2"),
                 ("very_long", f"{qparam}={LONG_URL_STRING}"),
