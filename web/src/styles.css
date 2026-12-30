@@ -1,0 +1,28 @@
+:root {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  color: #111827;
+  background: #f8fafc;
+}
+body { margin: 0; }
+.container { max-width: 960px; margin: 0 auto; padding: 24px; }
+header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; }
+h1 { margin: 0; font-size: 1.5rem; }
+.card { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 20px; margin-bottom: 16px; }
+label { display: block; font-weight: 600; margin-bottom: 6px; }
+input, textarea { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; margin-bottom: 14px; font: inherit; }
+button { background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 10px 16px; font-weight: 600; cursor: pointer; }
+button:disabled { opacity: 0.6; cursor: not-allowed; }
+button.secondary { background: #475569; }
+.banner { padding: 16px; border-radius: 8px; margin-bottom: 16px; border: 1px solid; }
+.banner.READY { background: #ecfdf5; border-color: #10b981; color: #065f46; }
+.banner.NOT_READY { background: #fef2f2; border-color: #ef4444; color: #991b1b; }
+.banner.INCOMPLETE { background: #fffbeb; border-color: #f59e0b; color: #92400e; }
+.tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; margin-right: 6px; }
+.tag.confirmed { background: #fee2e2; color: #991b1b; }
+.tag.suspected { background: #fef3c7; color: #92400e; }
+.tag.passed { background: #dcfce7; color: #166534; }
+.tag.failed { background: #fee2e2; color: #991b1b; }
+.tag.pending, .tag.skipped { background: #e2e8f0; color: #334155; }
+pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 0.82rem; white-space: pre-wrap; }
+.error { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 12px; border-radius: 6px; margin-bottom: 16px; }
+.screenshot { max-width: 100%; border: 1px solid #cbd5e1; border-radius: 6px; margin-top: 8px; }
