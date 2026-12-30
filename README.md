@@ -4,12 +4,13 @@
 
 VibeGuard runs an AI-generated web app in an isolated sandbox, attacks it, checks it against the prompt that created it, and gives one clear verdict: **READY**, **NOT READY** or **INCOMPLETE**. For each problem it offers a fix prompt you can paste into your AI coding tool, then re-tests to show what changed.
 
-![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-backend-009688?logo=fastapi&logoColor=white)
-![React](https://img.shields.io/badge/React-Vite-61DAFB?logo=react&logoColor=black)
-![Docker](https://img.shields.io/badge/Docker-sandbox-2496ED?logo=docker&logoColor=white)
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white" alt="Python" />
+  <img src="https://img.shields.io/badge/FastAPI-backend-009688?logo=fastapi&logoColor=white" alt="FastAPI" />
+  <img src="https://img.shields.io/badge/React-Vite-61DAFB?logo=react&logoColor=black" alt="React" />
+  <img src="https://img.shields.io/badge/Docker-sandbox-2496ED?logo=docker&logoColor=white" alt="Docker" />
+</p>
 
----
 
 ## The problem
 
