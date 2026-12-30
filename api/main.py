@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from platform_core.pipeline import _merge_findings, run_job
 from platform_core.verdict import compute_verdict
+from verifier.fix_prompts import populate_fix_prompts
 from verifier.retest import run_retest
 
 GITHUB_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?$")
@@ -225,6 +226,8 @@ def retest_job(job_id: str, req: RetestRequest | None = None) -> dict[str, Any]:
                 after_sec = after_snap.get("security") or {}
                 after_reqs = after_snap.get("requirements") or {}
         after_findings = _merge_findings(after_static, after_sec, after_reqs)
+        if after_findings:
+            after_findings = populate_fix_prompts({"findings": after_findings}).get("findings", after_findings)
         after_stages = {
             "static": "failed" if after_static.get("status") == "failed" else "passed",
             "sandbox": "failed" if after_sec.get("status") == "failed" else "passed",

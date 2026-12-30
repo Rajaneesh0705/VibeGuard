@@ -235,6 +235,7 @@ class TestVibeGuardAPI(unittest.TestCase):
             self.assertEqual(res.status_code, 200)
             self.assertEqual(res.json()["verdict"], "NOT READY")
             self.assertEqual(len(res.json()["findings"]), 1)
+            self.assertTrue(res.json()["findings"][0].get("fix_prompt"))
 
 
 if __name__ == "__main__":

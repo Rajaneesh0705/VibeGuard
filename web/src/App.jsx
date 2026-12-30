@@ -344,20 +344,36 @@ export default function App() {
                         if (pkg.isMajorUpgrade) notes.push('major upgrade');
                         if (pkg.hasUnfixed) notes.push('some advisories have no known fix');
                         const noteSuffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
-                        const combinedPromptParts = [];
-                        if (fixAll) {
-                          combinedPromptParts.push(
-                            `Upgrade ${pkg.key} to ${fixAll}${noteSuffix} to address all known advisories.`
-                          );
-                        } else if (pkg.hasUnfixed) {
-                          combinedPromptParts.push(
-                            `No known fix version is available for ${pkg.key} advisories.`
+                        const atIdx = pkg.key.lastIndexOf('@');
+                        const pkgName = atIdx > 0 ? pkg.key.slice(0, atIdx) : pkg.key;
+                        const currentVer = atIdx > 0 ? pkg.key.slice(atIdx + 1) : 'current';
+                        const fileLoc =
+                          pkg.items.find((f) => f.location && f.location.includes('('))?.location?.match(/\(([^)]+)\)/)?.[1] ||
+                          pkg.items[0]?.evidence?.manifest ||
+                          'package.json / package-lock.json';
+                        const advisoryLines = pkg.items.map((f) => {
+                          const advId = f.evidence?.advisory_id || f.evidence?.cve || f.id || 'advisory';
+                          return `- ${advId}: ${f.title || f.description || 'Known vulnerability'}`;
+                        });
+                        const promptLines = [
+                          `Update ${pkgName} from ${currentVer} to ${fixAll || 'a patched version'} in ${fileLoc} to resolve ${pkg.items.length} known advisory(ies):`,
+                          ...advisoryLines,
+                          '',
+                          'Steps:',
+                          `1. Target version: ${fixAll || 'none available (check upstream)'}${pkg.hasUnfixed ? ' — note: some advisories have no known fix.' : '.'}`,
+                        ];
+                        if (pkg.isMajorUpgrade) {
+                          promptLines.push(
+                            `2. MAJOR UPGRADE WARNING (${currentVer} -> ${fixAll}): check the ${pkgName} migration notes, verify your Node.js version compatibility, and update any related plugins/peer dependencies.`
                           );
                         }
-                        if (pkg.fixPrompts.length > 0) {
-                          combinedPromptParts.push(pkg.fixPrompts.join('\n\n'));
-                        }
-                        const combinedPrompt = combinedPromptParts.join('\n\n');
+                        promptLines.push(
+                          `${pkg.isMajorUpgrade ? 3 : 2}. Regenerate the lockfile (e.g., run npm install) so package-lock.json is updated.`,
+                          `${pkg.isMajorUpgrade ? 4 : 3}. Run the build and start the app (npm run build && npm start) to verify there are no breaking changes.`,
+                          `${pkg.isMajorUpgrade ? 5 : 4}. Do not change any application behaviour.`,
+                          `${pkg.isMajorUpgrade ? 6 : 5}. List all changed files when done.`
+                        );
+                        const combinedPrompt = promptLines.join('\n');
                         return (
                           <details
                             key={pkg.key}
